@@ -84,13 +84,13 @@ def main(argv=None):
     af = a.anchors or (a.folder / "anchors.csv")
     if Path(af).exists():
         import numpy as _np
-        t = _np.loadtxt(af, delimiter=",", skiprows=1, ndmin=2)
-        if t.size:
-            anchors = t[:, :2]
+        tab = _np.loadtxt(af, delimiter=",", skiprows=1, ndmin=2)   # (not `t`: that is the start time)
+        if tab.size:
+            anchors = tab[:, :2]
             # a third column: how far around each place to look (um): small, so numbers next to a cross
             # are not taken for it
-            if t.shape[1] >= 3:
-                radius = float(_np.median(t[:, 2]))
+            if tab.shape[1] >= 3:
+                radius = float(_np.median(tab[:, 2]))
     rep = ses.solve(anchors_um=anchors, anchor_radius_um=radius)
     cv = ses.render(seams=a.seams, blend_px=a.blend, gain=None if a.gain == "none" else a.gain)
     cv.save(a.out)

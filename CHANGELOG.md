@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.6.6
+- CLI: stitching with crosses (anchors.csv next to the frames) no longer fails at the end with "TypeError: unsupported format string passed to numpy.ndarray": the anchors table had taken the name of the start time.
+
 ## 0.6.5
 - Windows wheels (Python 3.10–3.13) published with every release: no compiler needed to install; MControl installs and updates MStitch from here by itself.
 
