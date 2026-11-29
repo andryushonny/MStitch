@@ -58,6 +58,8 @@ def main(argv=None):
     s.add_argument("--anchors", type=Path, default=None,
                    help="control points csv (x_um,y_um): crosses pinned at these stage places (default: anchors.csv "
                         "in the folder, if there)")
+    s.add_argument("--anchor-weight", type=float, default=0.25,
+                   help="how hard crosses pull their frames against a perfect overlap's 1 (small: seams stay exact)")
     s.add_argument("--gain", default="plane", choices=["plane", "scalar", "none"],
                    help="frames' brightness evened out against each other: per colour times exp(a + bx + cy) "
                         "(plane, default), times a constant (scalar), or not")
@@ -91,7 +93,7 @@ def main(argv=None):
             # are not taken for it
             if tab.shape[1] >= 3:
                 radius = float(_np.median(tab[:, 2]))
-    rep = ses.solve(anchors_um=anchors, anchor_radius_um=radius)
+    rep = ses.solve(anchors_um=anchors, anchor_radius_um=radius, anchor_weight=a.anchor_weight)
     cv = ses.render(seams=a.seams, blend_px=a.blend, gain=None if a.gain == "none" else a.gain)
     cv.save(a.out)
     print(rep.summary(), f"| {time.perf_counter() - t:.1f} s -> {a.out}")

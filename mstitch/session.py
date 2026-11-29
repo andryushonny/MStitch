@@ -103,13 +103,14 @@ class Session:
 
     # --- solve
     def solve(self, search_um: float | None = None, min_ncc: float = 0.3, min_overlap: float = 0.03,
-              anchors_um=None, anchor_radius_um: float | None = None, anchor_weight: float = 4.0) -> Report:
+              anchors_um=None, anchor_radius_um: float | None = None, anchor_weight: float = 0.25) -> Report:
         """Register overlapping pairs, then place all frames. search_um: how far a frame may be from where the
         stage says (default 6 x repeatability).
         anchors_um: control points, Nx2 stage um: lithography crosses whose true places are known (from the
         drawing, through the lattice). Each is looked for in every frame that holds it (within anchor_radius_um,
-        default 3 x repeatability) and pinned there, strongly (anchor_weight against a perfect pair's 1): drift
-        along the map cannot pile up between crosses. One found far off the others' consensus is dropped."""
+        default 3 x repeatability) and pinned there, gently (anchor_weight against a perfect pair's 1): the frames
+        keep to each other as their overlaps say (no seam torn to reach a cross, every distance kept); the pins
+        steer what the overlaps leave free (drift along the map, frames with no good overlap). One found far off the others' consensus is dropped."""
         s = self._s
         t0 = time.perf_counter()
         s.wait()

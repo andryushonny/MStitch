@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.6.7
+- Crosses pin their frames gently (weight 0.25 against a perfect overlap's 1, was 4): the frames keep to each other as their overlaps say, so no seam is torn to reach a cross and every distance in the map is kept; the pins only steer what the overlaps leave free. `--anchor-weight` to change it.
+
 ## 0.6.6
 - CLI: stitching with crosses (anchors.csv next to the frames) no longer fails at the end with "TypeError: unsupported format string passed to numpy.ndarray": the anchors table had taken the name of the start time.
 
