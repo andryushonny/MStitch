@@ -138,13 +138,14 @@ def main(argv=None):
             print(f"on the drawing ({st.get('bundle_numbering')}): {st['bundle_crosses']} crosses, "
                   f"{st['bundle_sightings_used']} of {st['bundle_sightings']} sightings; held out: median "
                   f"{st.get('bundle_loo_median_um') or 0:.3f}, worst {st.get('bundle_loo_max_um') or 0:.3f} um; camera "
-                  f"{st['bundle_camera_um_per_px']:.5f} um/px, turned {st['bundle_camera_turn_deg']:.3f} deg")
+                  f"{st.get('bundle_camera_um_per_px') or 0:.5f} um/px, turned {st.get('bundle_camera_turn_deg') or 0:.3f} deg")
         else:
             print(f"on the drawing: no ({st['bundle']})")
     if rep.stats.get("anchors_given"):
         st = rep.stats
-        print(f"crosses pinned: {st.get('anchors_used', 0)} of {st.get('anchors_found', 0)} found ({st['anchors_given']} given), "
-              f"left {st.get('anchor_rms_px', 0):.2f} px, drift before {st.get('anchor_drift_before_px') or 0:.2f} px")
+        # a statistic the run had no data for is None: printed as 0, never a crash after the map is saved
+        print(f"crosses pinned: {st.get('anchors_used') or 0} of {st.get('anchors_found') or 0} found ({st['anchors_given']} given), "
+              f"left {st.get('anchor_rms_px') or 0:.2f} px, drift before {st.get('anchor_drift_before_px') or 0:.2f} px")
     import json
     (a.out / "metrics.json").write_text(json.dumps(ses.metrics(), indent=1))
     # the objects on the map in stage um (centre, size, whole from one frame or not): for planning the next

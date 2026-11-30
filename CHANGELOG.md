@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.9.1
+- A scan with crosses given but none of them pinned (the drawing's bundle placed the frames instead) ended in "TypeError: unsupported format string passed to NoneType" after the map was made: the summary line printed a statistic it had no value for. Printed as 0 now.
+
 ## 0.9.0
 Every frame placed at once in the drawing's own coordinates, by the crosses on the frames themselves.
 - Crosses found on the raw frames by themselves (`drawing.find_crosses`): four arms each standing out of the background on its own (numbers, specks, crystals do not make four straight arms), turned up to 4 deg, the centre sub-pixel from the arms' profiles. On the 100x export of 30 Nov the same cross seen in different frames lands within 0.03 - 0.05 um.
