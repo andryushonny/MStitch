@@ -403,3 +403,43 @@ def test_reference_pins_frames_with_objects():
     pinned, rep = err(ref)
     assert has.sum() >= 8 and rep.stats["reference_used"] >= 10
     assert free.max() > 5 and pinned.max() < 1.5, (free.max(), pinned.max(), rep.stats)
+
+
+def test_design_pins_frames():
+    """Bare substrate, crosses every 60 um: the lithography drawing rendered (crosses only, metal bright, 1.5 um
+    off as a whole), and no map at all: each frame found in the drawing lands where it belongs."""
+    import synth
+    world0 = synth.world
+
+    def bare(w, h, seed=0):
+        img = world0(w, h, seed)
+        img[:] = (0.47, 0.52, 0.92)
+        return img
+
+    synth.world = bare
+    try:
+        sc = synth.scan(nx=6, ny=5, w=640, h=480, overlap=0.3, um_per_px=0.2, jitter_px=12, seed=3, noise=3.0,
+                        crosses_px=300.0)
+    finally:
+        synth.world = world0
+    u = 0.4
+    lo, hi = sc.crosses_um.min(0) - 40, sc.crosses_um.max(0) + 40
+    gx, gy = np.meshgrid(np.arange(lo[0], hi[0], u), np.arange(lo[1], hi[1], u))
+    img = np.ones(gx.shape, np.float32)
+    rot = np.linalg.inv(sc.m) / np.linalg.norm(np.linalg.inv(sc.m)[:, 0])    # image axes in stage um
+    for c in sc.crosses_um:
+        d = np.stack([gx - c[0], gy - c[1]], -1) @ np.linalg.inv(rot).T          # stage -> image-aligned um
+        arm = ((np.abs(d[..., 0]) <= 3.1) & (np.abs(d[..., 1]) <= 0.3)) | ((np.abs(d[..., 1]) <= 3.1) & (np.abs(d[..., 0]) <= 0.3))
+        img[arm] = 255
+    design = ms.Reference(img, [[u, 0, lo[0] + 1.5], [0, u, lo[1] - 1.0]], kind="design")
+    prof = ms.Profile.guess("sim", 0.2, rotation_deg=0.55, flip_y=True, frame=(sc.w, sc.h), repeatability_um=3)
+    out = {}
+    for name, ref in (("free", None), ("design", design)):
+        s = ms.Session(prof, mode="quality", eta=False)
+        for f in sc.frames:
+            s.add(f)
+        rep = s.solve(reference=ref)
+        out[name] = (errors(rep, sc, s.level), rep, s)
+    e, rep, s = out["design"]
+    assert rep.stats["design_found"] >= 20 and e.max() < 1.0, (e.max(), out["free"][0].max(), rep.stats)
+    assert len(s.training_pairs) == rep.stats["design_found"]
