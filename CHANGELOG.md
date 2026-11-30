@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.6.10
+- Pins keep the map's shape, not its place: the crosses given (anchors) are first moved by their common offset from where the frames found them, so a lattice known in other coordinates (another day's stage, a map moved onto the lattice) still pins every frame right, and the map is not dragged as a whole. Test: mostly bare substrate, frames 20 px off by the stage, lattice given 2.5 um off: frames 7 px rms off unpinned, 0.1 px pinned.
+
 ## 0.6.9
 - No more "Unable to allocate" on big scans: gain compensation kept every frame in memory as float32 RGB (15 MB a 1296 x 972 frame, 6 GB for 400 frames). Now at most ~750 MB of frames at a time; overlaps are taken in the order of their later frame, so a frame is read about once.
 

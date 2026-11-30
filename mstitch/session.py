@@ -181,6 +181,9 @@ class Session:
             a = np.array(rows)
             # how far the crosses sat from their places before pinning (the drift the pins take out)
             d0 = pos[a[:, 0].astype(int)] + a[:, 1:3] - a[:, 3:5]
+            # the map as a whole stays where its frames put it (where the stage was is not the pins' business):
+            # the pins are moved by their common offset and keep only the map's shape to the lattice
+            a[:, 3:5] += np.median(d0, axis=0)
             d0 -= np.median(d0, axis=0)
             before = float(np.sqrt((d0 ** 2).sum(axis=1).mean())) * scale
             for _ in range(2):

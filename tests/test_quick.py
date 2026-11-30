@@ -225,9 +225,11 @@ def test_crosses_pinned():
                 if 20 < u < inf["w"] - 20 and 20 < v < inf["h"] - 20:
                     c = refine(s._s.tile_rgb(k).astype(np.float32).mean(axis=2), u, v, 12)
                     if c is not None:
-                        d.append(np.hypot(*(rep.positions_px[k] + c - p)) * scale)
+                        d.append((rep.positions_px[k] + c - p) * scale)
                     break
-        return np.array(d)
+        d = np.array(d)
+        # the map as a whole may sit anywhere (pins keep its shape, not its place): each cross against the rest
+        return np.hypot(*(d - np.median(d, axis=0)).T)
 
     free = ms.Session(wrong, mode="quality", backend="cpu", eta=False)
     pinned = ms.Session(wrong, mode="quality", backend="cpu", eta=False)
@@ -237,7 +239,6 @@ def test_crosses_pinned():
     rf = free.solve()
     rp = pinned.solve(anchors_um=sc.crosses_um)
     df, dp = off(rf, free, sc.crosses_um), off(rp, pinned, sc.crosses_um)
-    df -= np.median(df)
     print("free", np.abs(df).max(), "pinned", dp.max(), rp.stats)
     assert rp.stats["anchors_used"] > 10
     # what is left is the frames' own scale (0.3 % of half a frame: about 1 px at the edges), which the pins
@@ -322,3 +323,31 @@ def test_bare_substrate_and_dust_do_not_drag_frames():
     rep = s.solve()
     e = errors(rep, sc, s.level)
     assert e.max() < 60, e.max()                # at most a few times the stage's own 20 px jitter
+
+
+def test_bare_substrate_frames_held_by_crosses():
+    """Mostly bare substrate: frames with nothing to match sit where the stage put them (20 px off). The lattice's
+    crosses, given 2.5 um off as a whole (where the stage was this time), put every frame right: the pins keep
+    the map's shape, not its place."""
+    import synth
+    world0 = synth.world
+
+    def sparse(w, h, seed=0):
+        img = world0(w, h, seed)
+        yy, xx = np.mgrid[0:h, 0:w]
+        img[~((xx < w * 0.35) & (yy < h * 0.4))] = (0.47, 0.52, 0.92)
+        return img
+
+    synth.world = sparse
+    try:
+        sc = synth.scan(nx=8, ny=8, w=640, h=480, overlap=0.35, um_per_px=0.2, jitter_px=20, seed=1, noise=3.0,
+                        crosses_px=300.0)
+    finally:
+        synth.world = world0
+    prof = ms.Profile.guess("sim", 0.2, rotation_deg=0.55, flip_y=True, frame=(sc.w, sc.h), repeatability_um=5)
+    s = ms.Session(prof, mode="quality", eta=False)
+    for f in sc.frames:
+        s.add(f)
+    rep = s.solve(anchors_um=sc.crosses_um + np.array([2.0, -1.5]), anchor_radius_um=6.0)
+    e = errors(rep, sc, s.level)
+    assert rep.stats["anchors_used"] > 50 and e.max() < 1.5, (e.max(), rep.stats)
