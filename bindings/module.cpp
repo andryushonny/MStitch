@@ -110,6 +110,8 @@ NB_MODULE(_core, m) {
              },
              "image"_a, "sx"_a, "sy"_a, "moving"_a = false, "row"_a = -1, "col"_a = -1)
         .def("wait", &ms::Session::wait, nb::call_guard<nb::gil_scoped_release>())
+        .def("remove_fixed_pattern", &ms::Session::remove_fixed_pattern, "max_frames"_a = 64, "min_rel"_a = 0.25,
+             nb::call_guard<nb::gil_scoped_release>())
         .def("pending", &ms::Session::pending)
         .def("tile_info",
              [](const ms::Session& s, size_t i) {

@@ -443,3 +443,83 @@ def test_design_pins_frames():
     e, rep, s = out["design"]
     assert rep.stats["design_found"] >= 20 and e.max() < 1.0, (e.max(), out["free"][0].max(), rep.stats)
     assert len(s.training_pairs) == rep.stats["design_found"]
+
+
+def test_bundle_places_frames_in_the_drawing():
+    """Crosses on bare substrate with a few clusters of crystals, the stage 12 px off: every frame placed in the
+    drawing's coordinates to a fraction of a pixel from the crosses it sees and its overlaps, the camera's scale
+    and turn measured, and the held-out crosses (each predicted without itself) honest about it."""
+    import synth_drawing as sd
+    dw = sd.drawing()
+    frames, m, St, truth = sd.scan(dw)
+    prof = ms.Profile.guess("sim", 0.05, rotation_deg=0.55, flip_y=True, frame=(640, 480), repeatability_um=1.0)
+    s = ms.Session(prof, mode="quality", eta=False)
+    for f in frames:
+        s.add(f)
+    # what the sample's placement is known to (a lattice from before): 3 um and 0.3 deg off
+    t = np.radians(0.3)
+    prior = np.array([[np.cos(t), -np.sin(t), 0], [np.sin(t), np.cos(t), 0]]) @ np.vstack([St, [0, 0, 1]])
+    prior[:, 2] += [3.0, -2.0]
+    rep = s.solve(drawing=dw, drawing_prior=prior)
+    st = rep.stats
+    assert st["bundle"] == "ok", st
+    b = s.bundle
+    scale = 2 ** s.level
+    # frame k's working pixel (0, 0) is full-res (0.5, 0.5)
+    err = np.array([np.hypot(*(b.q[k] - truth(k, 0.5 * (scale - 1), 0.5 * (scale - 1)))) for k in range(len(frames))])
+    print("frames off the drawing: rms %.4f max %.4f um" % (np.sqrt((err ** 2).mean()), err.max()), st)
+    # frames that see a cross: to a few nm; a frame over bare substrate with nothing to go by keeps the stage's
+    # own error (here up to 0.6 um)
+    seen = np.zeros(len(frames), bool)
+    for k, u, v in np.asarray(getattr(s, "bundle_sightings", np.zeros((0, 3)))).reshape(-1, 3):
+        seen[int(k)] = True
+    assert seen.sum() >= 10 and err[seen].max() < 0.03, (err[seen].max(), seen.sum())
+    assert err.max() < 1.0
+    assert abs(st["bundle_camera_um_per_px"] - 0.05 * scale) < 0.0005
+    # held out, a cross is predicted to a few nm where frames and overlaps hold it; where they do not (here
+    # one cross whose frames hang on the stage alone) the held-out error says so
+    assert st["bundle_loo_median_um"] < 0.02 and st["bundle_loo_max_um"] < 1.0, st
+
+
+def test_bundle_without_prior_keeps_distances():
+    """Where the sample lies is not known: the crosses' own directions turn the stage onto the drawing and the
+    numbering is provisional, but every distance between frames is the drawing's."""
+    import synth_drawing as sd
+    dw = sd.drawing()
+    frames, m, St, truth = sd.scan(dw, seed=2)
+    prof = ms.Profile.guess("sim", 0.05, rotation_deg=0.55, flip_y=True, frame=(640, 480), repeatability_um=1.0)
+    s = ms.Session(prof, mode="quality", eta=False)
+    for f in frames:
+        s.add(f)
+    rep = s.solve(drawing=dw)
+    assert rep.stats["bundle"] == "ok" and rep.stats["bundle_numbering"] == "provisional", rep.stats
+    seen = sorted({int(k) for k in s.bundle_sightings[:, 0]})
+    q = s.bundle.q
+    T = {k: truth(k, 0.5, 0.5) for k in seen}
+    d = [abs(np.hypot(*(q[a] - q[b])) - np.hypot(*(T[a] - T[b]))) for a in seen for b in seen if a < b]
+    assert len(seen) >= 8 and max(d) < 0.03, max(d)
+
+
+def test_cli_with_drawing(tmp_path):
+    """The command line as MControl runs it: frames (.json + .npy), reference/drawing.json with where the
+    sample lies; the map's manifest says where its pixels are in the drawing and how true it is."""
+    import json
+    import synth_drawing as sd
+    from mstitch.__main__ import main
+    dw = sd.drawing()
+    frames, m, St, truth = sd.scan(dw, seed=3)
+    for meta, px in sd.scan.raws:
+        name = f"f{meta['seq']:03d}"
+        (tmp_path / f"{name}.json").write_text(json.dumps(dict(meta, codec="raw")))
+        np.save(tmp_path / f"{name}.npy", px)
+    (tmp_path / "reference").mkdir()
+    (tmp_path / "reference" / "drawing.json").write_text(json.dumps({
+        "name": "test", "origin": list(dw.origin), "pitch": list(dw.pitch), "n": list(dw.n),
+        "outlines": [p.ravel().tolist() for p in dw.outlines], "stage_to_drawing": St.tolist()}))
+    prof = ms.Profile.guess("sim", 0.05, rotation_deg=0.55, flip_y=True, frame=(640, 480), repeatability_um=1.0)
+    prof.save(tmp_path / "profile.json")
+    main(["stitch", str(tmp_path), "--profile", str(tmp_path / "profile.json"), "--mode", "quality",
+          "--out", str(tmp_path / "map")])
+    man = json.loads((tmp_path / "map" / "manifest.json").read_text())
+    assert "drawing_from_px" in man and man["quality"]["bundle_numbering"] == "lattice", man.get("quality")
+    assert man["quality"]["bundle_loo_median_um"] < 0.03

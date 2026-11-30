@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.0
+Every frame placed at once in the drawing's own coordinates, by the crosses on the frames themselves.
+- Crosses found on the raw frames by themselves (`drawing.find_crosses`): four arms each standing out of the background on its own (numbers, specks, crystals do not make four straight arms), turned up to 4 deg, the centre sub-pixel from the arms' profiles. On the 100x export of 30 Nov the same cross seen in different frames lands within 0.03 - 0.05 um.
+- `bundle.solve`: one least-squares problem over every frame, the camera and the stage, in the drawing's coordinates (um): a cross (i, j) seen at pixel u of frame k: q_k + L u = X_ij (the drawing is true to nanometres); an overlap found at shift t: q_b - q_a = L t; the stage: q_k + L c = S s_k (its repeatability). L is the camera (scale and turn, square pixels), measured against the drawing; S the stage. Sparse (conjugate gradients), sightings and overlaps far off the rest dropped; an overlap or a sighting that carries a frame far from where the stage put it, against all the others, dropped too.
+- Honest about itself: the crosses are held out a fifth at a time, the rest solved again, each held-out cross predicted from its frames alone (`bundle_loo_*`): how far a point of the map can be from the drawing; a cross whose frames hang on the stage alone shows it.
+- The map's manifest: `drawing_from_px` (canvas px -> drawing um) and `quality` (crosses, held-out median / worst, camera, numbering).
+- Which cross is which: through where the sample lies (stage -> drawing, from MControl's lattice: reference/drawing.json `stage_to_drawing`). Without it the crosses' own directions turn the stage onto the drawing: the distances are the drawing's, the numbers provisional.
+- The frames' fixed pattern (dust on the optics, rings of the light: the same at every pixel of every frame) out of the images pairs are matched on, when it is strong (a quarter of a frame's own texture or more): else it is in both frames of a pair and pulls their match to "no shift".
+- Tests: crosses on bare substrate with clusters of crystals, the stage 12 px off: every frame that sees a cross placed in the drawing to 0.01 um, the camera's scale to 0.0001 um/px; held out, median 0.004 um; the command line as MControl runs it.
+
 ## 0.8.0
 - Frames pinned to the lithography drawing: a reference of kind "design" (reference/design.png + design.json: the drawing's marks rendered, metal bright). A frame is compared by where it differs from its own background (the marks look bright, dark or rimmed), so its crosses and numbers find their places in the drawing; crystals in it only lower the match (NCC 0.2 enough). Checked on the 100x export of 30 Nov: in 9 of 10 frames round crosses the drawing found the map off by what the cross itself shows (to 0.3 - 0.5 um, the frame's average against one point), the tenth refused (NCC 0.14). Test: bare substrate, crosses every 60 um, drawing only (no map), frames 6 px off -> 0.5 px.
 - Several references at once (`solve(reference=[...])`; the CLI takes every reference/*.png with its .json); stats per reference (map_found, design_found ...).

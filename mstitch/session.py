@@ -70,6 +70,7 @@ class Session:
         self.profile = profile
         self.mode = mode
         self.level = MODES[mode] if level is None else level
+        self.remove_pattern = True
         self._s = _core.Session(self.level, list(profile.m), threads)
         self.report: Report | None = None
         self.eta: Eta | None = Eta() if eta is True else (eta or None)
@@ -104,7 +105,7 @@ class Session:
     # --- solve
     def solve(self, search_um: float | None = None, min_ncc: float = 0.3, min_overlap: float = 0.03,
               anchors_um=None, anchor_radius_um: float | None = None, anchor_weight: float = 0.25,
-              reference=None, reference_weight: float = 0.25) -> Report:
+              reference=None, reference_weight: float = 0.25, drawing=None, drawing_prior=None) -> Report:
         """Register overlapping pairs, then place all frames. search_um: how far a frame may be from where the
         stage says (default 6 x repeatability).
         anchors_um: control points, Nx2 stage um: lithography crosses whose true places are known (from the
@@ -124,6 +125,10 @@ class Session:
         n = len(s)
         infos = [s.tile_info(k) for k in range(n)]
         scale = 2 ** self.level
+        # what every frame has at the same pixel (dust on the optics, rings of the light) out of the images
+        # the pairs are matched on: else it is in both frames of a pair and pulls their match to "no shift"
+        fp = getattr(s, "remove_fixed_pattern", None)
+        self.fixed_pattern = tuple(fp(64, 0.25)) if fp is not None and self.remove_pattern else (0.0, 0.0)
         if search_um is None:
             search_um = 6 * self.profile.repeatability_um
         search_px = max(4.0, search_um / self.profile.um_per_px / scale)
@@ -150,10 +155,15 @@ class Session:
         stats_backend = {"backend": s.backend_used, "backend_note": s.backend_note}
         stats_backend["search_um"] = float(search_um)
         stats_backend["gate_um"] = gate_um
+        stats_backend["fixed_pattern_frames"] = int(self.fixed_pattern[0])
+        stats_backend["fixed_pattern_rel"] = float(self.fixed_pattern[1])
         targets = np.asarray(anchors_um, float).reshape(-1, 2) if anchors_um is not None else np.zeros((0, 2))
         if len(targets) or reference is not None:
             pos, stats, edges = self._anchored(pos, stats, edges, targets, infos, min_ncc, anchor_radius_um,
                                                anchor_weight, reference, reference_weight)
+        self.bundle = None
+        if drawing is not None:
+            pos, stats = self._bundle(pos, stats, edges, infos, drawing, drawing_prior)
         t3 = time.perf_counter()
         self.timings = {"prepare_wait": t1 - t0, "register": t2 - t1, "solve": t3 - t2}
         stats.update(stats_backend)
@@ -236,6 +246,90 @@ class Session:
         stats["anchors_given"] = int(len(targets_um))
         stats.update(ref_stats)
         return pos, stats, edges
+
+    def _bundle(self, pos, stats, edges, infos, dw, prior):
+        """Crosses found in every frame by themselves, named by the drawing (through `prior`, stage um ->
+        drawing um, 2x3: where the sample lies on the stage, known to a few um), then every frame placed at once
+        in the drawing (bundle.solve). The map's pixels keep the camera's axes; the map -> drawing and map ->
+        stage transforms come out of the solve."""
+        from . import bundle
+        from .drawing import find_crosses
+        s = self._s
+        scale = 2 ** self.level
+        upp = self.profile.um_per_px * scale
+        n = len(infos)
+        ready = np.array([bool(i["ready"]) for i in infos])
+        sizes = np.array([[i["w"], i["h"]] for i in infos], float)
+        stage_c = np.array([[i["sx"], i["sy"]] for i in infos], float)
+        minv = np.linalg.inv(self.profile.matrix()) * scale           # working px -> stage um
+        out = dict(stats)
+        # every frame looked over for crosses (numpy lets go of the GIL: a few at a time)
+        import os
+        from concurrent.futures import ThreadPoolExecutor
+
+        def look(k):
+            g = s.tile_rgb(k).astype(np.float32).mean(axis=2)
+            return k, find_crosses(g, upp, dw.arm_um, dw.width_um)
+        with ThreadPoolExecutor(max_workers=max(1, min(8, (os.cpu_count() or 2)))) as ex:
+            found_in = list(ex.map(look, [k for k in range(n) if ready[k]]))
+        numbering = "lattice"
+        if prior is None:
+            # where the sample lies is not known: the crosses' own directions turn the stage onto the drawing
+            # (the sample lies flat: a turn, never a mirror; the quarter turn and which cross is which stay
+            # unknown, so the numbers are provisional, the geometry is not)
+            allc = [(k, c) for k, cs in found_in for c in cs]
+            if len(allc) < 3:
+                out["bundle"] = f"too few crosses found ({len(allc)})"
+                return pos, out
+            angs = []
+            for k, c in allc:
+                d = minv @ [np.cos(np.radians(c.angle)), np.sin(np.radians(c.angle))]
+                angs.append(np.degrees(np.arctan2(d[1], d[0])))
+            # arms every 90 deg: the median of the angles folded into (-45, 45]
+            a4 = (np.array(angs) + 45.0) % 90.0 - 45.0
+            phi = np.radians(float(np.median(a4)))
+            R = np.array([[np.cos(phi), np.sin(phi)], [-np.sin(phi), np.cos(phi)]])     # turns phi back
+            k0, c0 = max(allc, key=lambda kc: kc[1].z)
+            st0 = stage_c[k0] + minv @ (np.array([c0.u, c0.v]) - (sizes[k0] - 1) / 2.0)
+            mid = dw.node(max(1, dw.n[0] // 2), max(1, dw.n[1] // 2))
+            prior = np.c_[R, mid - R @ st0]
+            numbering = "provisional"
+        P = np.asarray(prior, float).reshape(2, 3)
+        sightings, nodes = [], []
+        found = 0
+        for k, cs in found_in:
+            found += len(cs)
+            best = {}
+            for c in cs:
+                st = stage_c[k] + minv @ (np.array([c.u, c.v]) - (sizes[k] - 1) / 2.0)
+                X = P[:, :2] @ st + P[:, 2]
+                ij, dist = dw.nearest(X)
+                if dist[0] > min(15.0, 0.25 * float(dw.pitch.min())):
+                    continue
+                key = (int(ij[0, 0]), int(ij[0, 1]))
+                # one sighting per cross per frame: the one nearest where it should be
+                if key not in best or dist[0] < best[key][0]:
+                    best[key] = (dist[0], c)
+            for key, (_, c) in best.items():
+                sightings.append([k, c.u, c.v])
+                nodes.append(dw.node(*key))
+        out["crosses_found"] = found
+        L0 = P[:, :2] @ minv
+        res = bundle.solve(n, sizes, stage_c, edges, sightings, nodes, ready, 0.5, upp,
+                           self.profile.repeatability_um, L0)
+        if res is None:
+            out["bundle"] = f"too few crosses named ({len(set(map(tuple, np.round(nodes, 3))))}; 3 needed)"
+            return pos, out
+        self.bundle_sightings = np.asarray(sightings, float).reshape(-1, 3)[res.used]
+        newpos = (np.linalg.inv(res.L) @ res.q.T).T
+        newpos[~ready] = pos[~ready]
+        self.bundle = res
+        ij, _ = dw.nearest(res.loo_nodes)
+        self.bundle_nodes = ij
+        out.update({f"bundle_{k}": v for k, v in res.stats.items()})
+        out["bundle"] = "ok"
+        out["bundle_numbering"] = numbering
+        return np.ascontiguousarray(newpos), out
 
     def _reference_rows(self, pos, infos, ref, weight):
         from .reference import frame_rows
@@ -348,6 +442,13 @@ class Session:
 
         cv = Canvas(renderer, (x0, y0), (W, H), self.level, self._stage_from_px(ready, pos, x0, y0), rep.poses,
                     rects)
+        b = getattr(self, "bundle", None)
+        if b is not None:
+            # canvas px -> drawing um, and how true the map is (for MControl and the export)
+            cv.drawing_from_px = np.c_[b.L, b.L @ [x0, y0]]
+            cv.quality = {k: v for k, v in rep.stats.items() if k.startswith("bundle")}
+            cv.quality["loo"] = [[int(i), int(j), float(e)] for (i, j), e in zip(self.bundle_nodes, b.loo_um)
+                                 if np.isfinite(e)]
         t_end = time.perf_counter()
         self.render_times = {"flat": t_box - t_flat, "objects": self.render_times_objects, "map": 0.0,
                              "other": (t_flat - t_render) + (t_end - t_box) - self.render_times_objects}
@@ -581,7 +682,13 @@ class Session:
         return self.eta.predict_features(self._key(backend), f, pending_frames=self._s.pending())
 
     def _stage_from_px(self, ready, pos, ox, oy):
-        """Affine canvas pixel -> stage um, fitted on frame centres (falls back to the profile matrix)."""
+        """Affine canvas pixel -> stage um, fitted on frame centres (falls back to the profile matrix); after a
+        bundle solve: canvas px -> map px -> drawing (L) -> stage (S undone)."""
+        b = getattr(self, "bundle", None)
+        if b is not None:
+            Si = np.linalg.inv(b.S[:, :2])
+            A = Si @ b.L
+            return np.c_[A, A @ [ox, oy] - Si @ b.S[:, 2]]
         infos = [self._s.tile_info(k) for k in ready]
         uv = np.array([[pos[k][0] - ox + 0.5 * (i["w"] - 1), pos[k][1] - oy + 0.5 * (i["h"] - 1)]
                        for k, i in zip(ready, infos)])

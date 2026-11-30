@@ -32,5 +32,5 @@ from .profile import Profile
 from .reference import Reference
 from .session import Report, Session
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 __all__ = ["cuda", "Canvas", "Cell", "Estimate", "Eta", "plan_features", "Profile", "Reference", "Report", "Session", "calibrate", "__version__"]

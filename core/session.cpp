@@ -235,4 +235,37 @@ void Session::gain_tile(size_t i, const std::array<double, 9>& g) {
     }
 }
 
+std::array<double, 2> Session::remove_fixed_pattern(int max_frames, double min_rel) {
+    std::vector<Tile*> ts;
+    for (auto& t : tiles_) if (t->ready && !t->failed) ts.push_back(t.get());
+    if (ts.size() < 12) return {0.0, 0.0};
+    const int w = ts[0]->w, h = ts[0]->h;
+    for (auto* t : ts) if (t->w != w || t->h != h) return {0.0, 0.0};
+    const size_t step = std::max<size_t>(1, ts.size() / size_t(std::max(12, max_frames)));
+    std::vector<Tile*> use;
+    for (size_t k = 0; k < ts.size(); k += step) use.push_back(ts[k]);
+    const size_t n = size_t(w) * h, m = use.size();
+    std::vector<int16_t> pat(n);
+    parallel_for(size_t(h), [&](size_t y) {
+        std::vector<int16_t> v(m);
+        for (size_t x = 0; x < size_t(w); ++x) {
+            const size_t i = y * w + x;
+            for (size_t k = 0; k < m; ++k) v[k] = use[k]->reg[i];
+            std::nth_element(v.begin(), v.begin() + m / 2, v.end());
+            pat[i] = v[m / 2];
+        }
+    });
+    double sp = 0, sf = 0;
+    for (size_t i = 0; i < n; ++i) {
+        sp += double(pat[i]) * pat[i];
+        sf += double(use[0]->reg[i]) * use[0]->reg[i];
+    }
+    const double rel = sf > 0 ? std::sqrt(sp / sf) : 0.0;
+    if (rel < min_rel) return {0.0, rel};
+    for (auto* t : ts)
+        for (size_t i = 0; i < n; ++i)
+            t->reg[i] = int16_t(std::clamp(int(t->reg[i]) - int(pat[i]), -32767, 32767));
+    return {double(m), rel};
+}
+
 }  // namespace ms

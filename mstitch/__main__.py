@@ -40,6 +40,11 @@ def load_folder(folder: Path):
             yield "image", (img, float(xyz[0]), float(xyz[1]))
 
 
+def _np_array(v):
+    import numpy as _np
+    return _np.asarray(v, float)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="mstitch")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -106,8 +111,18 @@ def main(argv=None):
     # and the lithography drawing rendered there: reference/design.png (kind "design")
     from .reference import Reference
     ref = [Reference.load(a.reference)] if a.reference else Reference.load_all(a.folder / "reference")
+    # the lithography drawing (reference/drawing.json, MControl writes it): crosses found on the frames by
+    # themselves, named, and every frame solved in the drawing's coordinates
+    dw, prior = None, None
+    dj = a.folder / "reference" / "drawing.json"
+    if dj.exists():
+        import json as _json
+        from .drawing import Drawing
+        dw = Drawing.load(dj)
+        pj = _json.loads(dj.read_text()).get("stage_to_drawing")
+        prior = _np_array(pj) if pj else None
     rep = ses.solve(anchors_um=anchors, anchor_radius_um=radius, anchor_weight=a.anchor_weight, reference=ref,
-                    reference_weight=a.reference_weight)
+                    reference_weight=a.reference_weight, drawing=dw, drawing_prior=prior)
     # frames and the drawing where each really is: material for a model that tells lithography in a frame
     if a.save_pairs and getattr(ses, "training_pairs", None):
         a.save_pairs.mkdir(parents=True, exist_ok=True)
@@ -117,6 +132,15 @@ def main(argv=None):
     cv = ses.render(seams=a.seams, blend_px=a.blend, gain=None if a.gain == "none" else a.gain)
     cv.save(a.out)
     print(rep.summary(), f"| {time.perf_counter() - t:.1f} s -> {a.out}")
+    if rep.stats.get("bundle"):
+        st = rep.stats
+        if st["bundle"] == "ok":
+            print(f"on the drawing ({st.get('bundle_numbering')}): {st['bundle_crosses']} crosses, "
+                  f"{st['bundle_sightings_used']} of {st['bundle_sightings']} sightings; held out: median "
+                  f"{st.get('bundle_loo_median_um') or 0:.3f}, worst {st.get('bundle_loo_max_um') or 0:.3f} um; camera "
+                  f"{st['bundle_camera_um_per_px']:.5f} um/px, turned {st['bundle_camera_turn_deg']:.3f} deg")
+        else:
+            print(f"on the drawing: no ({st['bundle']})")
     if rep.stats.get("anchors_given"):
         st = rep.stats
         print(f"crosses pinned: {st.get('anchors_used', 0)} of {st.get('anchors_found', 0)} found ({st['anchors_given']} given), "

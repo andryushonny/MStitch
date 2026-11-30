@@ -37,6 +37,13 @@ public:
     // -1 to 1 across the frame (gain compensation between frames).
     void gain_tile(size_t i, const std::array<double, 9>& g);
 
+    // What every frame has at the same pixel (dust on the optics, the camera's own pattern, rings of the
+    // light): the median over up to max_frames frames of the high-passed grey, taken out of each frame's
+    // registration image. Left alone, it is the same in both frames of a pair and pulls the match to "no
+    // shift". Returns {frames used (0: too few, sizes differ), the pattern's rms against a frame's}.
+    // Taken out only when it is at least min_rel of a frame's own (weaker: it does no harm left in).
+    std::array<double, 2> remove_fixed_pattern(int max_frames, double min_rel);
+
     // Stage-predicted top-left of each frame at the working level (frame centre = stage position).
     std::vector<Vec2> predicted() const;
     // Find overlapping pairs (from the stage prediction, or all pairs when !p.gated) and register them.

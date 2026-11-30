@@ -135,9 +135,13 @@ class Canvas:
                 rgba = np.dstack([img, np.where(own >= 0, 255, 0).astype(np.uint8)])
                 Image.fromarray(np.ascontiguousarray(rgba), "RGBA").save(folder / name)
                 names.append({"file": name, "x": x0, "y": y0})
-        (folder / "manifest.json").write_text(json.dumps({
-            "size": [W, H], "level": self.level, "origin": [float(v) for v in self.origin], "um_per_px": self.um_per_px,
-            "stage_from_px": self._a.tolist(), "tile": tile, "tiles": names}, indent=1))
+        man = {"size": [W, H], "level": self.level, "origin": [float(v) for v in self.origin],
+               "um_per_px": self.um_per_px, "stage_from_px": self._a.tolist(), "tile": tile, "tiles": names}
+        if getattr(self, "drawing_from_px", None) is not None:
+            man["drawing_from_px"] = np.asarray(self.drawing_from_px, float).tolist()
+        if getattr(self, "quality", None):
+            man["quality"] = self.quality
+        (folder / "manifest.json").write_text(json.dumps(man, indent=1))
         if self.poses:
             with open(folder / "poses.csv", "w", newline="") as f:
                 w = csv.DictWriter(f, fieldnames=list(self.poses[0].keys()))
