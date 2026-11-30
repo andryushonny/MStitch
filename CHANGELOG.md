@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.0
+- Frames pinned to the lithography drawing: a reference of kind "design" (reference/design.png + design.json: the drawing's marks rendered, metal bright). A frame is compared by where it differs from its own background (the marks look bright, dark or rimmed), so its crosses and numbers find their places in the drawing; crystals in it only lower the match (NCC 0.2 enough). Checked on the 100x export of 30 Nov: in 9 of 10 frames round crosses the drawing found the map off by what the cross itself shows (to 0.3 - 0.5 um, the frame's average against one point), the tenth refused (NCC 0.14). Test: bare substrate, crosses every 60 um, drawing only (no map), frames 6 px off -> 0.5 px.
+- Several references at once (`solve(reference=[...])`; the CLI takes every reference/*.png with its .json); stats per reference (map_found, design_found ...).
+- `--save-pairs DIR`: every frame found in the drawing saved with the drawing where it really is (npz): labelled data for a model that tells lithography from the rest in a frame, gathered by itself while stitching.
+
 ## 0.7.0
 - Frames pinned to a reference map: `Session.solve(reference=Reference(...))`, or reference/map.png + map.json in the frames' folder (`--reference`). The reference is a map of the same place by a weaker objective, already true to the lattice (each of its frames holds crosses: 20x maps fit the lattice to 0.16 um rms). Each frame is resampled against it at the reference's resolution (band-passed, partly whitened correlation; the contrast may be the other way round); where the peak stands out (10 sigma) and the two agree after the shift (NCC 0.3), the frame is pinned there like a cross. Over bare substrate a 100x frame holds nothing in common with its neighbours and sat where the stage put it (~1 um off); its objects, specks and crosses are in the reference, so distances between them come from the reference, not from the stage. Test: 8 x 8 frames at 0.05 um/px, a few clusters of crystals on bare substrate, stage 1 um off: the clusters' frames 3 - 6 px rms off unpinned, 0.1 - 0.2 px with a reference at 1/5 resolution, contrast inverted, itself 1 um off as a whole.
 

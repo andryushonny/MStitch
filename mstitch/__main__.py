@@ -61,7 +61,9 @@ def main(argv=None):
     s.add_argument("--reference", type=Path, default=None,
                    help="a map of the same place by a weaker objective, true to the lattice (png, with a .json beside "
                         "it: to_stage 2x3 px -> stage um, um_per_px): every frame found in it is pinned there "
-                        "(default: reference/map.png in the folder, if there)")
+                        "(default: every reference/*.png in the folder with its .json: map.png, design.png)")
+    s.add_argument("--save-pairs", type=Path, default=None,
+                   help="save every frame found in the drawing, with the drawing where it is (npz), to this folder")
     s.add_argument("--reference-weight", type=float, default=0.25,
                    help="how hard a frame found in the reference is held there, against a perfect pair's 1")
     s.add_argument("--anchor-weight", type=float, default=0.25,
@@ -101,13 +103,17 @@ def main(argv=None):
                 radius = float(_np.median(tab[:, 2]))
     # a reference map (weaker objective, true to the lattice): reference/map.png + map.json in the folder (a
     # folder of its own: its .json is not a frame's)
-    ref = None
-    rf = a.reference or (a.folder / "reference" / "map.png")
-    if Path(rf).exists():
-        from .reference import Reference
-        ref = Reference.load(rf)
+    # and the lithography drawing rendered there: reference/design.png (kind "design")
+    from .reference import Reference
+    ref = [Reference.load(a.reference)] if a.reference else Reference.load_all(a.folder / "reference")
     rep = ses.solve(anchors_um=anchors, anchor_radius_um=radius, anchor_weight=a.anchor_weight, reference=ref,
                     reference_weight=a.reference_weight)
+    # frames and the drawing where each really is: material for a model that tells lithography in a frame
+    if a.save_pairs and getattr(ses, "training_pairs", None):
+        a.save_pairs.mkdir(parents=True, exist_ok=True)
+        import numpy as _np
+        for q in ses.training_pairs:
+            _np.savez_compressed(a.save_pairs / f"{a.folder.name}_{q['k']:05d}.npz", **q)
     cv = ses.render(seams=a.seams, blend_px=a.blend, gain=None if a.gain == "none" else a.gain)
     cv.save(a.out)
     print(rep.summary(), f"| {time.perf_counter() - t:.1f} s -> {a.out}")

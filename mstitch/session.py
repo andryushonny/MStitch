@@ -186,9 +186,12 @@ class Session:
                     rows.append([k, c[0], c[1], t[0], t[1], weight])
         n_cross = len(rows)
         ref_stats = {}
-        if reference is not None:
-            ref_rows, ref_stats = self._reference_rows(pos, infos, reference, reference_weight)
-            rows += ref_rows
+        refs = [] if reference is None else (list(reference) if isinstance(reference, (list, tuple)) else [reference])
+        self.training_pairs = []
+        for ref in refs:
+            rr, st_ = self._reference_rows(pos, infos, ref, reference_weight)
+            rows += rr
+            ref_stats.update(st_)
         before = None
         if rows:
             a = np.array(rows)
@@ -225,7 +228,7 @@ class Session:
             stats.update(anchors_used=int((~kind).sum()), anchors_found=n_cross,
                          anchor_rms_px=float(np.sqrt((r[~kind] ** 2).mean())) if (~kind).any() else None,
                          anchor_drift_before_px=before)
-            if reference is not None:
+            if refs:
                 stats.update(reference_used=int(kind.sum()),
                              reference_rms_px=float(np.sqrt((r[kind] ** 2).mean())) if kind.any() else None)
         else:
@@ -236,7 +239,7 @@ class Session:
 
     def _reference_rows(self, pos, infos, ref, weight):
         from .reference import frame_rows
-        return frame_rows(self, pos, infos, ref, weight)
+        return frame_rows(self, pos, infos, ref, weight, self.training_pairs if ref.kind == "design" else None)
 
     def _poses(self, infos, pos, pred, edges, min_ncc):
         scale = 2 ** self.level

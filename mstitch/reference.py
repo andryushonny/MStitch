@@ -20,12 +20,19 @@ class Reference:
     sigmas of the rest of the correlation; the two after the shift)."""
 
     def __init__(self, image, to_stage, um_per_px: float | None = None, min_z: float = 10.0,
-                 min_ncc: float = 0.3):
+                 min_ncc: float | None = None, kind: str = "map", weight: float = 1.0, name: str = ""):
         img = np.asarray(image, np.float32)
         self.image = img.mean(axis=2) if img.ndim == 3 else img
         self.to_stage = np.asarray(to_stage, float).reshape(2, 3)
         self.um_per_px = float(um_per_px) if um_per_px else float(np.sqrt(abs(np.linalg.det(self.to_stage[:, :2]))))
-        self.min_z, self.min_ncc = min_z, min_ncc
+        # kind "design": the lithography drawing rendered (metal bright, substrate dark): only the marks are in
+        # it, so a frame is compared by where it differs from its background (marks, but crystals too: a lower
+        # NCC is enough)
+        self.kind = kind
+        self.min_z = min_z
+        self.min_ncc = min_ncc if min_ncc is not None else (0.2 if kind == "design" else 0.3)
+        self.weight = weight
+        self.name = name or kind
 
     @classmethod
     def load(cls, png, meta=None) -> "Reference":
@@ -35,7 +42,14 @@ class Reference:
         j = json.loads(Path(meta or png.with_suffix(".json")).read_text())
         img = np.asarray(Image.open(png).convert("L"), np.float32)
         img[img == 0] = np.nan                      # 0: no picture there (MControl writes 1 for black)
-        return cls(img, j["to_stage"], j.get("um_per_px"))
+        return cls(img, j["to_stage"], j.get("um_per_px"), kind=j.get("kind", "map"), weight=j.get("weight", 1.0),
+                   name=png.stem)
+
+    @classmethod
+    def load_all(cls, folder) -> list["Reference"]:
+        """Every *.png with its .json in a folder (reference/: map.png, design.png)."""
+        folder = Path(folder)
+        return [cls.load(p) for p in sorted(folder.glob("*.png")) if p.with_suffix(".json").exists()]
 
 
 def sample(img: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -105,7 +119,7 @@ def shifted(a: np.ndarray, d) -> np.ndarray:
     return np.fft.ifft2(np.fft.fft2(a) * np.exp(-2j * np.pi * (fx * d[0] + fy * d[1]))).real.astype(np.float32)
 
 
-def match(frame: np.ndarray, patch: np.ndarray, sig: float):
+def match(frame: np.ndarray, patch: np.ndarray, sig: float, kind: str = "map"):
     """frame (grid px) against the reference resampled on the same grid: shift d (the frame really is d further
     in grid px), how far the peak stands out (sigmas), and the NCC of the two after the shift (centre)."""
     gh, gw = frame.shape
@@ -113,6 +127,10 @@ def match(frame: np.ndarray, patch: np.ndarray, sig: float):
     p = np.nan_to_num(patch, nan=fill)
     # band: finer than the frame's lighting (sig), coarser than the pixel noise (1 px)
     a, b = blur(frame, 1.0) - blur(frame, sig), blur(p, 1.0) - blur(p, sig)
+    if kind == "design":
+        # the marks may look bright, dark, or bright with dark rims: how far from the background, either way
+        a = np.abs(a)
+        a = blur(a, 1.0) - blur(a, sig)
     if a.std() < 1e-6 or b.std() < 1e-6:
         return None
     a, b = (a - a.mean()) / a.std(), (b - b.mean()) / b.std()
@@ -126,7 +144,7 @@ def match(frame: np.ndarray, patch: np.ndarray, sig: float):
     return d, peak, ncc
 
 
-def frame_rows(ses, pos, infos, ref: Reference, weight: float):
+def frame_rows(ses, pos, infos, ref: Reference, weight: float, pairs: list | None = None):
     """A pin per frame found in the reference: [k, centre x, centre y, target x, target y, weight] (working px).
     The reference is resampled onto the frame's own grid at the reference's resolution, where the solve put the
     frame; both high-passed; phase correlation. Kept if the peak stands out, the two agree after the shift (NCC)
@@ -153,7 +171,7 @@ def frame_rows(ses, pos, infos, ref: Reference, weight: float):
         if np.isnan(patch).mean() > 0.2:
             continue
         frame = shrink(s.tile_rgb(k).astype(np.float32).mean(axis=2), gw, gh)
-        r = match(frame, patch, max(1.5, min(gw, gh) / 16))
+        r = match(frame, patch, max(1.5, min(gw, gh) / 16), ref.kind)
         if r is None:
             continue
         d, z, ncc = r
@@ -163,5 +181,12 @@ def frame_rows(ses, pos, infos, ref: Reference, weight: float):
         kept += 1
         c = np.array([inf["w"] / 2.0, inf["h"] / 2.0])
         t = pos[k] + c + d
-        rows.append([k, c[0], c[1], t[0], t[1], weight * min(1.0, ncc)])
-    return rows, {"reference_tried": tried, "reference_found": kept}
+        rows.append([k, c[0], c[1], t[0], t[1], weight * ref.weight * min(1.0, 2 * ncc if ref.kind == "design" else ncc)])
+        if pairs is not None:
+            # for a model to learn what in a frame is lithography: the frame and the drawing where it really is
+            gx2, gy2 = gx + d[0], gy + d[1]
+            st2 = np.stack([gx2 + pos[k][0], gy2 + pos[k][1]], -1) * scale @ minv.T
+            rp2 = st2 @ to_ref[:, :2].T + to_ref[:, 2]
+            pairs.append({"frame": frame.astype(np.float16), "label": sample(ref.image, rp2[..., 0], rp2[..., 1]).astype(np.float16),
+                          "k": k, "z": z, "ncc": ncc, "um_per_px": ref.um_per_px})
+    return rows, {f"{ref.name}_tried": tried, f"{ref.name}_found": kept}
