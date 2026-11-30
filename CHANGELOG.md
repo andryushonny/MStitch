@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.6.9
+- No more "Unable to allocate" on big scans: gain compensation kept every frame in memory as float32 RGB (15 MB a 1296 x 972 frame, 6 GB for 400 frames). Now at most ~750 MB of frames at a time; overlaps are taken in the order of their later frame, so a frame is read about once.
+
 ## 0.6.8
 - Frames no longer dragged far off over bare substrate: after a first pass, the sure overlaps (match 0.6 and better) show how far frames really sit from where the stage put them, and every pair is looked for again only that far (5 sigma round their common offset, 2 um at least). In the wide window (6 x repeatability, 30 um) a pair over bare substrate found its "match" on dust on the optics or noise; at 100x, with mostly bare substrate, frames went ~50 um off and the map repeated strips of the sample ("22 of 64 frames apart from the rest"). Test: 8 x 8 frames at 0.05 um/px, mostly bare, dusty optics: frames 1000 px rms off before, 15 px (the stage's own jitter) now. The window used is in the stats (gate_um).
 

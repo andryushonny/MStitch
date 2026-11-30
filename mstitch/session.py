@@ -418,18 +418,29 @@ class Session:
         e = rep.edges
         n = len(s)
         infos = [s.tile_info(k) for k in range(n)]
-        cache = {}
+        # a few frames in memory at a time (all of them as float32 RGB took 15 MB a frame: out of memory on big
+        # scans); overlaps are taken in the order of their later frame, so the frames needed stay close
+        from collections import OrderedDict
+        cache = OrderedDict()
+        frame_mb = max(1.0, max((f["w"] * f["h"] * 12 / 2 ** 20 for f in infos), default=1.0))
+        keep = int(max(8, min(256, 768 / frame_mb)))
 
         def img(k):
-            if k not in cache:
-                v = s.tile_rgb(k).astype(np.float32)
-                if flat is not None and flat.shape == v.shape:
-                    v = v / np.maximum(flat, 0.05)
-                cache[k] = v
-            return cache[k]
+            if k in cache:
+                cache.move_to_end(k)
+                return cache[k]
+            v = s.tile_rgb(k).astype(np.float32)
+            if flat is not None and flat.shape == v.shape:
+                v /= np.maximum(flat, 0.05)
+            cache[k] = v
+            while len(cache) > keep:
+                cache.popitem(last=False)
+            return v
 
         rows = []  # i, j, xi, yi, xj, yj, dlog (3)
-        for q in np.flatnonzero(e["used"].astype(bool)):
+        used = np.flatnonzero(e["used"].astype(bool))
+        used = used[np.lexsort((np.minimum(e["i"][used], e["j"][used]), np.maximum(e["i"][used], e["j"][used])))]
+        for q in used:
             i, j = int(e["i"][q]), int(e["j"][q])
             wi, hi, wj, hj = infos[i]["w"], infos[i]["h"], infos[j]["w"], infos[j]["h"]
             dx, dy = (np.round(pos[j] - pos[i])).astype(int)
