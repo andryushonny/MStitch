@@ -351,3 +351,55 @@ def test_bare_substrate_frames_held_by_crosses():
     rep = s.solve(anchors_um=sc.crosses_um + np.array([2.0, -1.5]), anchor_radius_um=6.0)
     e = errors(rep, sc, s.level)
     assert rep.stats["anchors_used"] > 50 and e.max() < 1.5, (e.max(), rep.stats)
+
+
+def test_reference_pins_frames_with_objects():
+    """100x over mostly bare substrate with a few clusters of crystals: the clusters' frames, held only by the
+    stage across the bare parts (20 px = 1 um), are found in a reference map at 1/5 resolution with the contrast
+    the other way round, itself 1 um off as a whole: their distances become the reference's."""
+    import synth
+    world0 = synth.world
+
+    def sparse(w, h, seed=0):
+        img = world0(w, h, seed)
+        yy, xx = np.mgrid[0:h, 0:w]
+        keep = np.zeros((h, w), bool)
+        rng = np.random.default_rng(seed + 7)
+        for _ in range(6):
+            cx, cy = rng.uniform(0, w), rng.uniform(0, h)
+            keep |= (xx - cx) ** 2 + (yy - cy) ** 2 < (0.08 * w) ** 2
+        img[~keep] = (0.47, 0.52, 0.92)
+        return img
+
+    synth.world = sparse
+    try:
+        sc = synth.scan(nx=8, ny=8, w=640, h=480, overlap=0.35, um_per_px=0.05, jitter_px=20, seed=1, noise=3.0)
+    finally:
+        synth.world = world0
+    F = 5
+    world = sc.sample.mean(axis=2)
+    H, W = world.shape
+    small = world[:H // F * F, :W // F * F].reshape(H // F, F, W // F, F).mean(axis=(1, 3))
+    small = 0.3 + 0.8 * (1 - small) + np.random.default_rng(5).normal(0, 0.01, small.shape)
+    minv = np.linalg.inv(sc.m)
+    ref = ms.Reference(small.astype(np.float32),
+                       np.c_[minv * F, minv @ (np.array([0.5 * F - 0.5] * 2) - sc.off) + np.array([1.0, -0.7])])
+    prof = ms.Profile.guess("sim", 0.05, rotation_deg=0.55, flip_y=True, frame=(sc.w, sc.h), repeatability_um=1.5)
+    base = np.array((0.47, 0.52, 0.92))
+    has = np.array([(np.abs(sc.sample[int(t[1] + sc.off[1]):int(t[1] + sc.off[1]) + sc.h,
+                                      int(t[0] + sc.off[0]):int(t[0] + sc.off[0]) + sc.w] - base).max(axis=2) > 0.05).mean()
+                    > 0.05 for t in sc.truth])
+
+    def err(reference):
+        s = ms.Session(prof, mode="quality", eta=False)
+        for f in sc.frames:
+            s.add(f)
+        rep = s.solve(reference=reference)
+        d = (rep.positions_px * 2 ** s.level - sc.truth)[has]
+        d -= np.median(d, axis=0)
+        return np.hypot(*d.T), rep
+
+    free, _ = err(None)
+    pinned, rep = err(ref)
+    assert has.sum() >= 8 and rep.stats["reference_used"] >= 10
+    assert free.max() > 5 and pinned.max() < 1.5, (free.max(), pinned.max(), rep.stats)

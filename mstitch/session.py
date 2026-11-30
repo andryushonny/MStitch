@@ -103,14 +103,20 @@ class Session:
 
     # --- solve
     def solve(self, search_um: float | None = None, min_ncc: float = 0.3, min_overlap: float = 0.03,
-              anchors_um=None, anchor_radius_um: float | None = None, anchor_weight: float = 0.25) -> Report:
+              anchors_um=None, anchor_radius_um: float | None = None, anchor_weight: float = 0.25,
+              reference=None, reference_weight: float = 0.25) -> Report:
         """Register overlapping pairs, then place all frames. search_um: how far a frame may be from where the
         stage says (default 6 x repeatability).
         anchors_um: control points, Nx2 stage um: lithography crosses whose true places are known (from the
         drawing, through the lattice). Each is looked for in every frame that holds it (within anchor_radius_um,
         default 3 x repeatability) and pinned there, gently (anchor_weight against a perfect pair's 1): the frames
         keep to each other as their overlaps say (no seam torn to reach a cross, every distance kept); the pins
-        steer what the overlaps leave free (drift along the map, frames with no good overlap). One found far off the others' consensus is dropped."""
+        steer what the overlaps leave free (drift along the map, frames with no good overlap). One found far off the others' consensus is dropped.
+        reference: a map of the same place made with a weaker objective and already true to the lattice (every
+        frame of it holds crosses): each frame is looked for in it, and where found, pinned there like a cross
+        (reference_weight, times how sure the match is). Over bare substrate at high magnification a frame has
+        nothing to match with its neighbours, but its objects and crosses are in the reference: so the distances
+        between them are the reference's, not the stage's."""
         s = self._s
         t0 = time.perf_counter()
         s.wait()
@@ -144,9 +150,10 @@ class Session:
         stats_backend = {"backend": s.backend_used, "backend_note": s.backend_note}
         stats_backend["search_um"] = float(search_um)
         stats_backend["gate_um"] = gate_um
-        if anchors_um is not None and len(anchors_um):
-            pos, stats, edges = self._anchored(pos, stats, edges, np.asarray(anchors_um, float), infos, min_ncc,
-                                               anchor_radius_um, anchor_weight)
+        targets = np.asarray(anchors_um, float).reshape(-1, 2) if anchors_um is not None else np.zeros((0, 2))
+        if len(targets) or reference is not None:
+            pos, stats, edges = self._anchored(pos, stats, edges, targets, infos, min_ncc, anchor_radius_um,
+                                               anchor_weight, reference, reference_weight)
         t3 = time.perf_counter()
         self.timings = {"prepare_wait": t1 - t0, "register": t2 - t1, "solve": t3 - t2}
         stats.update(stats_backend)
@@ -154,7 +161,8 @@ class Session:
         self.report = Report(pos, pred, edges, stats, self._poses(infos, pos, pred, edges, min_ncc), self.level)
         return self.report
 
-    def _anchored(self, pos, stats, edges, targets_um, infos, min_ncc, radius_um, weight):
+    def _anchored(self, pos, stats, edges, targets_um, infos, min_ncc, radius_um, weight, reference=None,
+                  reference_weight=0.25):
         from .crosses import refine
         s = self._s
         scale = 2 ** self.level
@@ -176,9 +184,15 @@ class Session:
                 c = refine(greys[k], u, v, r_px)
                 if c is not None:
                     rows.append([k, c[0], c[1], t[0], t[1], weight])
+        n_cross = len(rows)
+        ref_stats = {}
+        if reference is not None:
+            ref_rows, ref_stats = self._reference_rows(pos, infos, reference, reference_weight)
+            rows += ref_rows
         before = None
         if rows:
             a = np.array(rows)
+            kind = np.r_[np.zeros(n_cross, bool), np.ones(len(rows) - n_cross, bool)]   # True: from the reference
             # how far the crosses sat from their places before pinning (the drift the pins take out)
             d0 = pos[a[:, 0].astype(int)] + a[:, 1:3] - a[:, 3:5]
             # the map as a whole stays where its frames put it (where the stage was is not the pins' business):
@@ -193,13 +207,14 @@ class Session:
                 keep = r <= lim
                 if keep.all() or keep.sum() < 2:
                     break
-                a = a[keep]
+                a, kind = a[keep], kind[keep]
             r = np.linalg.norm(pos[a[:, 0].astype(int)] + a[:, 1:3] - a[:, 3:5], axis=1) * scale
             # the camera's scale against the drawing: two crosses in one frame, their distance in the frame against
             # their distance by the drawing (what pins cannot fix: a frame is only moved, not stretched)
             ratios = []
-            for k in np.unique(a[:, 0]):
-                q = a[a[:, 0] == k]
+            ac = a[~kind]
+            for k in np.unique(ac[:, 0]):
+                q = ac[ac[:, 0] == k]
                 for i in range(len(q)):
                     for j in range(i + 1, len(q)):
                         dt = np.hypot(*(q[i, 3:5] - q[j, 3:5]))
@@ -207,12 +222,21 @@ class Session:
                             ratios.append(np.hypot(*(q[i, 1:3] - q[j, 1:3])) / dt)
             if ratios:
                 stats["frame_scale_ppm"] = float((np.median(ratios) - 1) * 1e6)
-            stats.update(anchors_used=int(len(a)), anchors_found=len(rows), anchor_rms_px=float(np.sqrt((r ** 2).mean())),
+            stats.update(anchors_used=int((~kind).sum()), anchors_found=n_cross,
+                         anchor_rms_px=float(np.sqrt((r[~kind] ** 2).mean())) if (~kind).any() else None,
                          anchor_drift_before_px=before)
+            if reference is not None:
+                stats.update(reference_used=int(kind.sum()),
+                             reference_rms_px=float(np.sqrt((r[kind] ** 2).mean())) if kind.any() else None)
         else:
             stats.update(anchors_used=0, anchors_found=0)
         stats["anchors_given"] = int(len(targets_um))
+        stats.update(ref_stats)
         return pos, stats, edges
+
+    def _reference_rows(self, pos, infos, ref, weight):
+        from .reference import frame_rows
+        return frame_rows(self, pos, infos, ref, weight)
 
     def _poses(self, infos, pos, pred, edges, min_ncc):
         scale = 2 ** self.level

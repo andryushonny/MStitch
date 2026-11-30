@@ -74,6 +74,8 @@ class Scan:
     w: int
     h: int
     crosses_um: np.ndarray | None = None   # Mx2 true stage um of the crosses drawn (crosses_px)
+    sample: np.ndarray | None = None       # the world (full-res px, RGB 0..1)
+    off: np.ndarray | None = None          # world px = image coordinates + off; stage um = minv @ (world - off)
 
 
 def stage_matrix(um_per_px: float, rot_deg: float, flip_y: bool) -> np.ndarray:
@@ -128,4 +130,4 @@ def scan(nx=6, ny=5, w=640, h=480, overlap=0.25, um_per_px=0.5, rot_deg=0.55, fl
                 "raw_bytes": px.nbytes, "xyz_um": [float(s[0]), float(s[1]), 0.0],
                 "moving": bool(moving and k in moving)}
         frames.append(Frame(meta, pack_lossless(px)))
-    return Scan(frames, true_tl, m, w, h, crosses_um)
+    return Scan(frames, true_tl, m, w, h, crosses_um, sample, off)

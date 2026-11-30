@@ -29,7 +29,8 @@ from .calibrate import calibrate
 from .canvas import Canvas, Cell
 from .eta import Estimate, Eta, plan_features
 from .profile import Profile
+from .reference import Reference
 from .session import Report, Session
 
 __version__ = "0.6.10"
-__all__ = ["cuda", "Canvas", "Cell", "Estimate", "Eta", "plan_features", "Profile", "Report", "Session", "calibrate", "__version__"]
+__all__ = ["cuda", "Canvas", "Cell", "Estimate", "Eta", "plan_features", "Profile", "Reference", "Report", "Session", "calibrate", "__version__"]
