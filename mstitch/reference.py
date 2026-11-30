@@ -29,11 +29,13 @@ class Reference:
 
     @classmethod
     def load(cls, png, meta=None) -> "Reference":
-        """reference.png and reference.json ({"to_stage": [[a, b, c], [d, e, f]], "um_per_px": ...})."""
+        """map.png and map.json beside it ({"to_stage": [[a, b, c], [d, e, f]], "um_per_px": ...})."""
         from PIL import Image
         png = Path(png)
         j = json.loads(Path(meta or png.with_suffix(".json")).read_text())
-        return cls(np.asarray(Image.open(png).convert("L"), np.float32), j["to_stage"], j.get("um_per_px"))
+        img = np.asarray(Image.open(png).convert("L"), np.float32)
+        img[img == 0] = np.nan                      # 0: no picture there (MControl writes 1 for black)
+        return cls(img, j["to_stage"], j.get("um_per_px"))
 
 
 def sample(img: np.ndarray, x: np.ndarray, y: np.ndarray) -> np.ndarray:

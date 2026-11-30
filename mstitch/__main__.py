@@ -61,7 +61,7 @@ def main(argv=None):
     s.add_argument("--reference", type=Path, default=None,
                    help="a map of the same place by a weaker objective, true to the lattice (png, with a .json beside "
                         "it: to_stage 2x3 px -> stage um, um_per_px): every frame found in it is pinned there "
-                        "(default: reference.png in the folder, if there)")
+                        "(default: reference/map.png in the folder, if there)")
     s.add_argument("--reference-weight", type=float, default=0.25,
                    help="how hard a frame found in the reference is held there, against a perfect pair's 1")
     s.add_argument("--anchor-weight", type=float, default=0.25,
@@ -99,9 +99,10 @@ def main(argv=None):
             # are not taken for it
             if tab.shape[1] >= 3:
                 radius = float(_np.median(tab[:, 2]))
-    # a reference map (weaker objective, true to the lattice): reference.png + reference.json next to the frames
+    # a reference map (weaker objective, true to the lattice): reference/map.png + map.json in the folder (a
+    # folder of its own: its .json is not a frame's)
     ref = None
-    rf = a.reference or (a.folder / "reference.png")
+    rf = a.reference or (a.folder / "reference" / "map.png")
     if Path(rf).exists():
         from .reference import Reference
         ref = Reference.load(rf)
