@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (branch ref-anchor)
+## 0.7.0
 - Frames pinned to a reference map: `Session.solve(reference=Reference(...))`, or reference/map.png + map.json in the frames' folder (`--reference`). The reference is a map of the same place by a weaker objective, already true to the lattice (each of its frames holds crosses: 20x maps fit the lattice to 0.16 um rms). Each frame is resampled against it at the reference's resolution (band-passed, partly whitened correlation; the contrast may be the other way round); where the peak stands out (10 sigma) and the two agree after the shift (NCC 0.3), the frame is pinned there like a cross. Over bare substrate a 100x frame holds nothing in common with its neighbours and sat where the stage put it (~1 um off); its objects, specks and crosses are in the reference, so distances between them come from the reference, not from the stage. Test: 8 x 8 frames at 0.05 um/px, a few clusters of crystals on bare substrate, stage 1 um off: the clusters' frames 3 - 6 px rms off unpinned, 0.1 - 0.2 px with a reference at 1/5 resolution, contrast inverted, itself 1 um off as a whole.
 
 ## 0.6.10
