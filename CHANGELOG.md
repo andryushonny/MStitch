@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.6.8
+- Frames no longer dragged far off over bare substrate: after a first pass, the sure overlaps (match 0.6 and better) show how far frames really sit from where the stage put them, and every pair is looked for again only that far (5 sigma round their common offset, 2 um at least). In the wide window (6 x repeatability, 30 um) a pair over bare substrate found its "match" on dust on the optics or noise; at 100x, with mostly bare substrate, frames went ~50 um off and the map repeated strips of the sample ("22 of 64 frames apart from the rest"). Test: 8 x 8 frames at 0.05 um/px, mostly bare, dusty optics: frames 1000 px rms off before, 15 px (the stage's own jitter) now. The window used is in the stats (gate_um).
+
 ## 0.6.7
 - Crosses pin their frames gently (weight 0.25 against a perfect overlap's 1, was 4): the frames keep to each other as their overlaps say, so no seam is torn to reach a cross and every distance in the map is kept; the pins only steer what the overlaps leave free. `--anchor-weight` to change it.
 

@@ -286,3 +286,39 @@ def test_cross_in_a_small_window():
     g[(np.abs(xx - cx) < 3) & (np.abs(yy - cy) < 20)] = 60
     c = refine(g, 61, 58, 13)
     assert c is not None and abs(c[0] - cx) < 0.6 and abs(c[1] - cy) < 0.6, c
+
+
+def test_bare_substrate_and_dust_do_not_drag_frames():
+    """Most of the sample bare, the same dust specks in every frame, a wide stage window (100x): a pair over bare
+    substrate must not 'match' far from where the stage put it (before 0.6.8 frames went ~50 um off and the map
+    repeated strips of the sample)."""
+    import synth
+    world0, vig0 = synth.world, synth.vignette
+
+    def sparse(w, h, seed=0):
+        img = world0(w, h, seed)
+        yy, xx = np.mgrid[0:h, 0:w]
+        img[~((xx < w * 0.35) & (yy < h * 0.4))] = (0.47, 0.52, 0.92)
+        return img
+
+    def dusty(w, h, k=0.35):
+        v = vig0(w, h, k).copy()
+        rng = np.random.default_rng(99)
+        yy, xx = np.ogrid[0:h, 0:w]
+        for _ in range(25):
+            cx, cy, r = rng.uniform(0, w), rng.uniform(0, h), rng.uniform(3, 12)
+            v *= (1 - 0.12 * np.exp(-((xx - cx) ** 2 + (yy - cy) ** 2) / (2 * r * r))).astype(np.float32)
+        return v
+
+    synth.world, synth.vignette = sparse, dusty
+    try:
+        sc = synth.scan(nx=8, ny=8, w=640, h=480, overlap=0.35, um_per_px=0.05, jitter_px=20, seed=2, noise=3.0)
+    finally:
+        synth.world, synth.vignette = world0, vig0
+    prof = ms.Profile.guess("sim", 0.05, rotation_deg=0.55, flip_y=True, frame=(sc.w, sc.h), repeatability_um=5)
+    s = ms.Session(prof, mode="quality")
+    for f in sc.frames:
+        s.add(f)
+    rep = s.solve()
+    e = errors(rep, sc, s.level)
+    assert e.max() < 60, e.max()                # at most a few times the stage's own 20 px jitter

@@ -122,9 +122,28 @@ class Session:
             search_um = 6 * self.profile.repeatability_um
         search_px = max(4.0, search_um / self.profile.um_per_px / scale)
         s.register(search_px, True, 8, min_overlap, self.backend)
+        pos, stats, edges = s.solve(1e-3, min_ncc, 1.5, 5)
+        # The window narrowed to what the stage really does: the sure overlaps (sharp matches) show how far the
+        # frames sit from where the stage put them; every pair is then looked for again only that far (5 sigma
+        # round their common offset, 2 um at least). In a wide window a pair over bare substrate found its "match"
+        # anywhere (dust on the optics, noise) and dragged frames tens of um off: the map showed the same strip
+        # of the sample again and again.
+        gate_um = None
+        found = edges["found"].astype(bool) & (edges["ncc"] >= max(0.6, min_ncc))
+        if found.sum() >= 6:
+            dev = edges["t"][found] - edges["pred"][found]
+            med = np.median(dev, axis=0)
+            sig = 1.4826 * np.median(np.abs(dev - med), axis=0)
+            px_per_um = 1.0 / (self.profile.um_per_px * scale)
+            gate_px = float(np.abs(med).max() + max(5 * float(sig.max()), 2.0 * px_per_um))
+            if gate_px < 0.8 * search_px:
+                s.register(gate_px, True, 8, min_overlap, self.backend)
+                pos, stats, edges = s.solve(1e-3, min_ncc, 1.5, 5)
+                gate_um = gate_px / px_per_um
         t2 = time.perf_counter()
         stats_backend = {"backend": s.backend_used, "backend_note": s.backend_note}
-        pos, stats, edges = s.solve(1e-3, min_ncc, 1.5, 5)
+        stats_backend["search_um"] = float(search_um)
+        stats_backend["gate_um"] = gate_um
         if anchors_um is not None and len(anchors_um):
             pos, stats, edges = self._anchored(pos, stats, edges, np.asarray(anchors_um, float), infos, min_ncc,
                                                anchor_radius_um, anchor_weight)
