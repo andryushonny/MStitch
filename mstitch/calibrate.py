@@ -383,3 +383,160 @@ def focus_plane(m, objective, region, points=None, span=None, n=11, ambient=None
     cal.set("focus_plane", d, _who(m))
     _say(log, f"focus plane: tilt {d['tilt_um_per_mm']:.2f} um/mm, points off it {d['rms']:.2f} um rms")
     return cal.items["focus_plane"]
+
+
+# ----------------------------------------------------------------------------- stage, filter
+def stage(m, objective, n=8, ambient=None, log=None) -> dict:
+    """repeatability (same-side approach), backlash (approach from 4 sides) and settling time, on a textured spot.
+    Frames compared at a shift of 0.3 field (never at zero: the sensor's fixed pattern would pull the peak)."""
+    cal = Calibration(objective, ambient)
+    if cal.M is None:
+        raise RuntimeError("calibrate the orientation first")
+    p = Params.load(cal.obj)
+    p.subpatches = 1
+    pre = Prep(cal)
+    W, H = cal.frame_size
+    Mh = cal.M / 2
+    x0, y0, _ = m.stage.position
+    d = np.linalg.solve(cal.M, [0.3 * W, 0.0])                 # 0.3 field along image x, in stage um
+    back = 30.0
+    m.goto(x=x0 - back, y=y0 - back); ref = asnp(pre(m.snap(x=x0, y=y0).raw()))
+    R = int(np.abs(Mh).max() * 8 + 15)
+
+    def shift(g):
+        pr = find_pairs(np.array([[0, 0], Mh @ d]), W // 2, H // 2, 0.0)[0]
+        register_pairs([pr], lambda k: ref if k == 0 else g, p, R)
+        if not pr.ok:
+            raise RuntimeError(f"stage: no match on this spot ({pr.why}) -- move to a textured place")
+        return np.linalg.solve(Mh, pr.s)                      # um of the stage
+
+    rng = np.random.default_rng(0)
+    rep = []
+    for _ in range(n):
+        ox, oy = rng.uniform(-100, 100, 2)
+        m.goto(x=x0 + ox, y=y0 + oy)
+        m.goto(x=x0 + d[0] - back, y=y0 + d[1] - back)
+        rep.append(shift(asnp(pre(m.snap(x=x0 + d[0], y=y0 + d[1]).raw()))))
+    rep = np.array(rep)
+    sigma = float(np.sqrt(np.mean(np.var(rep, 0))))
+    sides = {}
+    for name, (bx, by) in {"x-": (-back, 0), "x+": (back, 0), "y-": (0, -back), "y+": (0, back)}.items():
+        v = []
+        for _ in range(3):
+            m.goto(x=x0 + d[0] + bx, y=y0 + d[1] + by)
+            v.append(shift(asnp(pre(m.snap(x=x0 + d[0], y=y0 + d[1]).raw()))))
+        sides[name] = (np.mean(v, 0) - rep.mean(0)).tolist()
+    backlash = float(max(np.hypot(*v) for v in sides.values()))
+    # settling: frames at increasing waits after the same approach vs a long wait
+    waits = [0, 10, 20, 40, 80, 150, 300]
+    m.goto(x=x0 + d[0] - back, y=y0 + d[1] - back)
+    late = shift(asnp(pre(m.snap(x=x0 + d[0], y=y0 + d[1], settle_ms=600).raw())))
+    settle = waits[-1]
+    for w in waits:
+        m.goto(x=x0 + d[0] - back, y=y0 + d[1] - back)
+        if np.hypot(*(shift(asnp(pre(m.snap(x=x0 + d[0], y=y0 + d[1], settle_ms=w).raw()))) - late)) < max(0.05, sigma / 3):
+            settle = w
+            break
+    m.goto(x=x0, y=y0)
+    cal.set("stage", dict(sigma_um=sigma, backlash_um=backlash, sides_um=sides, settle_ms=settle, n=n), _who(m))
+    _say(log, f"stage: repeatability {sigma:.3f} um, backlash up to {backlash:.2f} um, settles in {settle} ms")
+    return cal.items["stage"]
+
+
+def filter_band(m, objective, ambient=None, log=None) -> dict:
+    """the phase correlation's band from the coherence of real overlaps: 3 x 3 frames, every pair aligned, the
+    coherence gamma(k) of the aligned crops averaged over pairs; k_hi where gamma falls below 0.5"""
+    from .register import _crops
+    cal = Calibration(objective, ambient)
+    if cal.M is None:
+        raise RuntimeError("calibrate the orientation first")
+    p = Params.load(cal.obj)
+    p.subpatches = 1
+    G, ST = _grid_frames(m, cal, 0.3, 3, 3, 2, 30.0)
+    W, H = cal.frame_size
+    pairs = find_pairs(ST @ (cal.M / 2).T, W // 2, H // 2, 0.3)
+    R = int(np.abs(cal.M / 2).max() * 5 + 15)
+    register_pairs(pairs, lambda k: G[k], p, R)
+    ok = [pr for pr in pairs if pr.ok]
+    if len(ok) < 3:
+        raise RuntimeError("filter: too few pairs match -- move to a textured place")
+    nb = 40
+    num = np.zeros(nb, complex); da = np.zeros(nb); db = np.zeros(nb)
+    for pr in ok:
+        si = np.round(pr.s)
+        a, b, _ = _crops(G[pr.a], G[pr.b], si, (256, 256))
+        if a.shape != (256, 256):
+            continue
+        fr = pr.s - si
+        ky, kx = np.meshgrid(np.fft.fftfreq(256), np.fft.fftfreq(256), indexing="ij")
+        Fa = np.fft.fft2(a - a.mean())
+        Fb = np.fft.fft2(b - b.mean()) * np.exp(-2j * np.pi * (kx * fr[0] + ky * fr[1]))
+        k = np.hypot(kx, ky)
+        idx = np.minimum((k / 0.5 * nb).astype(int), nb - 1)
+        num += np.bincount(idx.ravel(), (Fa * np.conj(Fb)).ravel().real, nb) + 1j * np.bincount(idx.ravel(), (Fa * np.conj(Fb)).ravel().imag, nb)
+        da += np.bincount(idx.ravel(), (np.abs(Fa) ** 2).ravel(), nb)
+        db += np.bincount(idx.ravel(), (np.abs(Fb) ** 2).ravel(), nb)
+    gam = np.abs(num) / np.sqrt(np.maximum(da * db, 1e-30))
+    kc = (np.arange(nb) + 0.5) / nb * 0.5
+    below = np.nonzero((gam < 0.5) & (kc > 0.02))[0]
+    k_hi = float(np.clip(kc[below[0]] if len(below) else 0.25, 0.04, 0.25))
+    k_lo = 0.01
+    cal.set("filter", dict(k_lo=k_lo, k_hi=k_hi, alpha=0.8, coherence=[kc.tolist(), gam.tolist()], pairs=len(ok)), _who(m))
+    _say(log, f"filter: coherence above 0.5 up to {k_hi:.3f} cycles/px (half size): band {k_lo}..{k_hi:.3f}")
+    return cal.items["filter"]
+
+
+# ----------------------------------------------------------------------------- everything, in order
+ALL_STEPS = ["exposure", "dark", "flat", "focus", "orientation", "distortion", "orientation", "stage", "filter", "scale"]
+
+
+def calibrate_all(m, objective, ambient, lattice, ask, log=None, only_missing=True, on_step=None) -> list:
+    """every calibration MStitch needs for this objective and room light, in order; the operator is asked to
+    put the stage where each step needs it.  only_missing: steps already valid are skipped (a new exposure makes
+    the dark and the flat new too)."""
+    cal = Calibration(objective, ambient)
+    have = {c.item: c.ok for c in cal.check(exposure_ms=float(m.camera.exposure_ms), light_level=int(m.light.level),
+                                            lattice=lattice)}
+    obj = cal.obj
+    need = {s for s in ALL_STEPS if not only_missing or not have.get(s, False)} - {"focus"}
+    if "exposure" in need:
+        need |= {"dark", "flat"}
+    if "distortion" in need:
+        need.add("orientation")                    # again after the distortion: measured on corrected frames
+    geometry = {"orientation", "distortion", "stage", "filter", "scale"}
+    todo = [s for s in ALL_STEPS if s in need or (s == "focus" and need & geometry)]
+    if not todo:
+        _say(log, f"{obj}: everything calibrated for '{ambient}'")
+        return []
+    say = {
+        "exposure": f"{obj}: put a textured part of the substrate (crosses, crystals) under the objective and focus "
+                    "by eye. The lamp level stays as it is now for every scan with this room light.",
+        "flat": "Flat field: the stage will wander +-300 um around here. Stay over the substrate (no edge of the "
+                "chip, no large dirt nearby).",
+        "focus": "Geometry (focus, orientation, distortion, stage, filter): stay on a textured spot; the stage makes "
+                 "small grids around it and finds the focus itself. Do not touch the microscope.",
+        "scale": f"Scale: move onto the lattice of crosses ({lattice or 'el56'}) so several crosses are in view, focus "
+                 "by eye.",
+    }
+    done = []
+    asked = set()
+    for k, step in enumerate(todo):
+        if on_step:
+            on_step(step, k, len(todo))
+        q = say.get(step)
+        if q and step not in asked:
+            asked.add(step)
+            if not ask(q):
+                raise RuntimeError(f"stopped before {step}")
+        if step == "scale":
+            focus(m, objective, ambient=ambient, log=log)
+            scale(m, objective, lattice or "el56", ambient=ambient, log=log)
+        elif step == "dark":
+            dark(m, objective, ask, ambient=ambient, log=log)
+        elif step == "filter":
+            filter_band(m, objective, ambient=ambient, log=log)
+        else:
+            globals()[step](m, objective, ambient=ambient, log=log)
+        done.append(step)
+    _say(log, f"{obj}: calibrated {', '.join(dict.fromkeys(done))} for '{ambient}'; kept on this PC for every project")
+    return done

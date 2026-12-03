@@ -78,6 +78,11 @@ class Params:
                 p = p.updated(json.loads(f.read_text(encoding="utf-8")))
         return p
 
+    @staticmethod
+    def overrides(objective: str) -> dict:
+        f = data_dir() / f"params_{objective}.json"
+        return json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+
     def updated(self, d: dict) -> "Params":
         names = {f.name: f.type for f in fields(self)}
         kw = asdict(self)

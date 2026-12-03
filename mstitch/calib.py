@@ -192,28 +192,27 @@ class Calibration:
             out.append(Check("scale", True, f"{s.get('lattice')}, {s.get('n_crosses')} crosses, +-{1e6*s.get('sigma_rel',0):.0f} ppm; {_src(s)}"))
         else:
             out.append(Check("scale", False, "missing: mstitch calibrate scale (a few frames over the crosses)"))
-        for name, ttl in SESSION_ITEMS.items():
+        # once per objective, kept on this PC for every project: the stage and the correlation filter
+        for name, how in (("stage", "repeatability, backlash, settling on a textured spot"),
+                          ("filter", "band of the phase correlation from the signal's coherence")):
+            d = it.get(name)
+            out.append(Check(name, bool(d), _src(d) if d else f"missing: mstitch calibrate {name} ({how})"))
+        d = self.item("exposure")
+        if not d:
+            out.append(Check("exposure", False, "missing: mstitch calibrate exposure"))
+        else:
+            ok, why = bool(d.get("ok")), [] if d.get("ok") else ["saturated"]
+            if exposure_ms is not None and abs(d.get("exposure_ms", -1) - exposure_ms) > 0.01 * exposure_ms:
+                ok = False; why.append(f"calibrated at {d.get('exposure_ms'):.2f} ms, camera at {exposure_ms:.2f} ms")
+            out.append(Check("exposure", ok, "; ".join(why) or _src(d)))
+        # per sample: measured by the scan itself at its start when missing or stale
+        for name, ttl in (("focus", SESSION_ITEMS["focus"]), ("focus_plane", SESSION_ITEMS["focus_plane"])):
             d = self.item(name)
-            if not d:
-                out.append(Check(name, False, f"missing: mstitch calibrate {name.replace('_', '-')}"))
-                continue
-            a_ = now - d.get("time", 0)
-            ok, why = a_ < ttl, []
-            if not ok:
-                why.append(f"{a_/60:.0f} min old (limit {ttl/60:.0f})")
-            if name == "exposure" and exposure_ms is not None and abs(d.get("exposure_ms", -1) - exposure_ms) > 0.01 * exposure_ms:
-                ok = False; why.append("checked at another exposure")
-            if name == "exposure" and not d.get("ok", False):
-                ok = False; why.append("saturated")
-            if name == "focus" and not d.get("ok", False):
-                ok = False; why.append("not at a sharpness maximum")
-            if name == "focus_plane" and region is not None:
-                cov = plane_covers(d, region)
-                if not cov:
-                    ok = False; why.append("does not cover the region (measure points around it)")
-                if d.get("rms", 1e9) > DOF_UM.get(self.obj, 3) / 4:
-                    ok = False; why.append(f"points off the plane by {d.get('rms'):.2f} um rms")
-            out.append(Check(name, ok, "; ".join(why) or _src(d)))
+            fresh = bool(d) and now - d.get("time", 0) < ttl and d.get("ok", True)
+            if name == "focus_plane" and fresh and region is not None:
+                fresh = plane_covers(d, region) and d.get("rms", 1e9) <= DOF_UM.get(self.obj, 3) / 4
+            out.append(Check(name, True, _src(d) if fresh else
+                             "from the focus points of this objective (>= 3 around the region), else measured at the scan's start"))
         return out
 
     def ready(self, **kw) -> tuple[bool, list[Check]]:

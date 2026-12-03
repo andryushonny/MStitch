@@ -3,7 +3,7 @@
   python -m mstitch info
   python -m mstitch status   --objective 10x --ambient dark|white|yellow [--lattice el56] [--region x0 y0 x1 y1] [--json]
   python -m mstitch calibrate ITEM --objective 10x --ambient dark|white|yellow [--lattice el56] [--region x0 y0 x1 y1]
-        ITEM: exposure dark flat vignetting orientation distortion scale focus focus-plane
+        ITEM: all exposure dark flat vignetting focus stage orientation distortion filter scale focus-plane
   python -m mstitch scan     --objective 10x --ambient dark|white|yellow --lattice el56 --region x0 y0 x1 y1 --out DIR [--no-summary]
   python -m mstitch simulate --out DIR          # the whole pipeline on the simulated microscope
 
@@ -26,7 +26,13 @@ def _connect(a):
     return cls(host=a.host, name="MStitch") if a.host else cls(name="MStitch")
 
 
+_ASK_STDIN = False
+
+
 def _ask(q: str) -> bool:
+    if _ASK_STDIN:                        # mc-operator shows the question and writes the answer back
+        _emit(dict(event="ask", level="info", msg=q))
+        return sys.stdin.readline().strip().lower().startswith("y")
     try:
         import tkinter as tk
         from tkinter import messagebox
@@ -56,9 +62,13 @@ def main(argv=None):
     ap.add_argument("--sim", action="store_true", help="the simulated microscope")
     ap.add_argument("--no-summary", action="store_true")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--focus-points", nargs="*", type=float, default=[], help="x y z triples (um): the operator's focus points of this objective")
+    ap.add_argument("--ask", choices=["dialog", "stdin"], default="dialog", help="how the operator is asked")
     ap.add_argument("--exposure-ms", type=float, help="status: the camera's exposure (else asked from the microscope)")
     ap.add_argument("--light", type=int, help="status: the lamp level (else asked from the microscope)")
     a = ap.parse_args(argv)
+    global _ASK_STDIN
+    _ASK_STDIN = a.ask == "stdin"
 
     if a.cmd == "info":
         from .backend import info
@@ -97,7 +107,16 @@ def main(argv=None):
         try:
             if amb is None:
                 raise ValueError("say the room light: --ambient dark | white | yellow")
-            if it == "dark":
+            if it == "all":
+                done = C.calibrate_all(m, a.objective, amb, a.lattice, _ask, log=log,
+                                       on_step=lambda s, k, n: _emit(dict(event="step", level="info", item=s, i=k, n=n, msg=f"{k+1}/{n}: {s}")))
+                _emit(dict(event="calibrated", level="info", item="all", msg=f"done: {', '.join(done) or 'nothing missing'}"))
+                return 0
+            if it == "filter":
+                r = C.filter_band(m, a.objective, ambient=amb, log=log)
+            elif it == "stage":
+                r = C.stage(m, a.objective, ambient=amb, log=log)
+            elif it == "dark":
                 r = C.dark(m, a.objective, _ask, ambient=amb, log=log)
             elif it == "scale":
                 r = C.scale(m, a.objective, a.lattice or "el56", ambient=amb, log=log)
@@ -117,7 +136,8 @@ def main(argv=None):
         from .scan import ScanFailed, Scanner
         if not (a.lattice and a.region and a.out and a.ambient):
             ap.error("scan needs --lattice, --ambient, --region and --out")
-        sc = Scanner(m, a.objective, a.region, a.lattice, a.out, on_event=_emit, interactive=not a.no_summary, ambient=a.ambient)
+        sc = Scanner(m, a.objective, a.region, a.lattice, a.out, on_event=_emit, interactive=not a.no_summary, ambient=a.ambient,
+                     focus_points=[a.focus_points[i:i + 3] for i in range(0, len(a.focus_points) - 2, 3)])
         try:
             res = sc.run()
         except NotReady as e:

@@ -27,10 +27,14 @@ Per objective (4x, 10x, 20x, 100x), every item must be green, else the scan is r
 | dark | `mstitch calibrate dark` (lamp off, confirmed by the operator) | per room light and exposure |
 | flat + vignetting | `mstitch calibrate flat` (vignetting left after it < 2 %) | per room light, exposure and lamp level |
 | scale | `mstitch calibrate scale --lattice el56` (3x3 frames over the crosses) | per objective |
-| exposure | `mstitch calibrate exposure` (no saturated pixel) | per room light, 2 h |
-| focus | `mstitch calibrate focus` (z at a sharpness maximum) | 30 min |
-| focus plane | `mstitch calibrate focus-plane --region x0 y0 x1 y1` (corners + centre) | 2 h, must cover the region |
+| exposure | `mstitch calibrate exposure` (no saturated pixel) | per room light |
+| stage | `mstitch calibrate stage` (repeatability, backlash from 4 sides, settling time) | per objective |
+| filter | `mstitch calibrate filter` (correlation band from the coherence of real overlaps) | per objective |
+| focus plane | the operator's focus points of this objective (>= 3 around the region); else measured at the scan's start | per sample |
 
+`mstitch calibrate all` (mc-operator: Calibration -> All) runs every missing item in order and asks the operator
+only to put the stage where a step needs it. Everything is kept on this PC (%LOCALAPPDATA%\MStitch), shared by all
+projects.
 ```
 python -m mstitch status --objective 10x --ambient dark --lattice el56 --region 0 0 800 600
 ```

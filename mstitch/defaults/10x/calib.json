@@ -96,6 +96,17 @@
    "confirmed_by": "imported: experiments 02/03 (mcontrol), 2026-12-03",
    "note": "vignetting after the flat not verified in the experiment: mstitch calibrate vignetting experiments were run with the room dark",
    "ambient": "dark"
+  },
+  "exposure@dark": {
+   "exposure_ms": 13.34222265625,
+   "ok": true,
+   "p999_frac": 0.8,
+   "ambient": "dark",
+   "light_level": 3,
+   "source": "experiment02_v2 percentile regulator (99.9th percentile at 0.8 of full scale)",
+   "time": 1764775000.0,
+   "time_str": "2026-12-03",
+   "confirmed_by": "imported: experiments 02/03 (mcontrol), 2026-12-03"
   }
  },
  "filter": {

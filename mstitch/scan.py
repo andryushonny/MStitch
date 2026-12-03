@@ -96,7 +96,8 @@ class FrameStore:
 # ----------------------------------------------------------------------------- the scan
 class Scanner:
     def __init__(self, m, objective, region, lattice: str, out, params: Params | None = None, on_event=None,
-                 interactive: bool = True, cal: Calibration | None = None, colour: bool = True, ambient: str | None = None):
+                 interactive: bool = True, cal: Calibration | None = None, colour: bool = True, ambient: str | None = None,
+                 focus_points=None):
         self.m = m
         self.obj = objective_key(objective)
         self.region = tuple(map(float, region))
@@ -105,6 +106,19 @@ class Scanner:
         self.out = Path(out)
         self.p = params or Params.load(self.obj)
         self.cal = cal or Calibration(self.obj, ambient)
+        self.focus_points = [tuple(map(float, p)) for p in (focus_points or [])]   # (x, y, z) set by the operator for this objective
+        # what the calibrations measured, unless the user set it in the summary window
+        ov = Params.overrides(self.obj) if params is None else {}
+        f, st = self.cal.items.get("filter"), self.cal.items.get("stage")
+        if f:
+            for k in ("k_lo", "k_hi", "alpha"):
+                if k not in ov and k in f:
+                    setattr(self.p, k, float(f[k]))
+        if st:
+            if "stage_sigma_um" not in ov:
+                self.p.stage_sigma_um = max(1.5 * st["sigma_um"], 0.2)
+            if "settle_ms" not in ov:
+                self.p.settle_ms = float(max(st["settle_ms"], 10))
         self.on_event = on_event or (lambda e: print(json.dumps(e, ensure_ascii=False), flush=True))
         self.interactive = interactive
         self.colour = colour
@@ -454,8 +468,48 @@ class Scanner:
         return out
 
     # ---- the whole scan
+    def focus_first(self):
+        """the focus plane of this sample, measured now when missing, stale or not covering the region"""
+        from . import calibrate as C
+        from .calib import DOF_UM, SESSION_ITEMS, fit_plane, plane_covers
+        if len(self.focus_points) >= 3:
+            d = fit_plane(self.focus_points)
+            d["region"] = list(self.region)
+            d["source"] = f"{len(self.focus_points)} focus points set in mc-operator for {self.obj}"
+            if not plane_covers(d, self.region):
+                raise ScanFailed(f"the focus points of {self.obj} do not surround the region: add points near its corners")
+            if d["rms"] > DOF_UM.get(self.obj, 3) / 4:
+                raise ScanFailed(f"the focus points of {self.obj} are {d['rms']:.2f} um off one plane (limit "
+                                 f"{DOF_UM.get(self.obj, 3) / 4:.2f}): check them")
+            self.cal.set("focus_plane", d, "mc-operator focus points")
+            self.emit("info", "focus", f"focus plane from {len(self.focus_points)} points: tilt {d['tilt_um_per_mm']:.2f} um/mm, "
+                      f"off the plane {d['rms']:.2f} um rms")
+            return
+        if self.focus_points:
+            self.emit("warn", "focus", f"only {len(self.focus_points)} focus point(s) for {self.obj}: the plane is measured automatically")
+        d = self.cal.item("focus_plane")
+        fresh = bool(d) and time.time() - d.get("time", 0) < SESSION_ITEMS["focus_plane"] and plane_covers(d, self.region) \
+            and d.get("rms", 1e9) <= DOF_UM.get(self.obj, 3) / 4
+        if fresh:
+            return
+        self.emit("info", "focus", "measuring the focus plane over the region (corners and centre)")
+        x0, y0, x1, y1 = self.region
+        self.m.goto(x=(x0 + x1) / 2, y=(y0 + y1) / 2)
+        log = lambda s: self.emit("info", "focus", s)
+        try:
+            C.focus(self.m, self.obj, ambient=self.cal.ambient, log=log)
+            C.focus_plane(self.m, self.obj, self.region, ambient=self.cal.ambient, log=log)
+        except RuntimeError as e:
+            raise ScanFailed(f"focus plane: {e}")
+        self.cal = Calibration(self.obj, self.cal.ambient)
+
     def run(self):
         self.gate()
+        try:
+            self.focus_first()
+        except ScanFailed as e:
+            self.emit("error", "failed", str(e))
+            return dict(ok=False, error=str(e), log=self.log)
         self.prep = Prep(self.cal)
         self.B_cal = np.linalg.inv(self.cal.A_half)
         self.store = FrameStore(self.p.temp_budget_gb)
