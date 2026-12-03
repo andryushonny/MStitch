@@ -31,8 +31,11 @@ def _who(m) -> str:
         v = mcontrol.__version__
     except Exception:
         v = "?"
-    host = getattr(getattr(m, "link", None), "host", None) or type(m).__name__
-    return f"mcontrol {v} @ {host}"
+    link = getattr(m, "link", None)
+    host = getattr(link, "addr", None) or getattr(link, "host", None) or type(m).__name__
+    server = getattr(link, "server", {}) or {}
+    name = server.get("name", "") if isinstance(server, dict) else ""
+    return f"mcontrol {v} @ {host}{' ' + name if name else ''}"
 
 
 def _avg(m, n):
@@ -191,7 +194,7 @@ def orientation(m, objective, step_frac=0.15, n=3, log=None) -> dict:
     return cal.items["orientation"]
 
 
-def distortion(m, objective, n=5, step_frac=0.2, n_avg=4, degree=5, boot=20, log=None) -> dict:
+def distortion(m, objective, n=7, step_frac=0.15, n_avg=4, degree=5, boot=20, log=None) -> dict:
     """self-calibration on an n x n grid: every overlap, sub-patch correspondences, polynomial + frame offsets
     fitted together, bootstrap over pairs; refuses to save a field that is not significant"""
     cal = Calibration(objective)

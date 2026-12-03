@@ -36,7 +36,7 @@ def run_sim(out="sim_scan", interactive=False, region=(0, 0, 600, 450), lattice=
              ("dark", lambda: C.dark(m, obj, lambda q: True, n=8, log=log)),
              ("flat", lambda: C.flat(m, obj, n=24, log=log)),
              ("orientation", lambda: C.orientation(m, obj, log=log)),
-             ("distortion", lambda: C.distortion(m, obj, n=5, n_avg=1, boot=6, log=log)),
+             ("distortion", lambda: C.distortion(m, obj, n=5, step_frac=0.2, n_avg=2, boot=6, log=log)),
              ("scale", lambda: C.scale(m, obj, lattice, n=3, log=log)),
              ("focus", lambda: C.focus(m, obj, log=log)),
              ("focus_plane", lambda: C.focus_plane(m, obj, region, log=log))]

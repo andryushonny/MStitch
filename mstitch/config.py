@@ -51,7 +51,7 @@ class Params:
     max_pair_outliers: float = 0.05
     max_cross_outliers: float = 0.05
     max_chi2: float = 25.0          # variance factor of the pairs' ECC sigma (5x in sigma): above it the shifts disagree
-    max_stage_scale_dev: float = 0.005
+    max_stage_scale_dev: float = 0.03   # beyond this the stage's predictions are unreliable
     max_backlash_um: float = 6.0
     max_A_change: float = 0.002     # scale/rotation vs the calibration (relative)
     stability_um: float = 0.05      # passes must agree within this

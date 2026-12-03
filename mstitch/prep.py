@@ -50,9 +50,10 @@ class Prep:
 
 
 # ----------------------------------------------------------------------------- checks
-def saturation(raw, bits: int = 8) -> dict:
+def saturation(raw, bits: int | None = None) -> dict:
     """fraction of saturated pixels and the 99.9th percentile of the brightest Bayer channel vs full scale"""
     a = asxp(raw)
+    bits = bits or (8 if a.dtype == xp.uint8 else 12)
     full = 2 ** bits - 1
     ch = [a[i::2, j::2] for i in (0, 1) for j in (0, 1)]
     p999 = max(float(xp.percentile(c[::4, ::4].astype(xp.float32), 99.9)) for c in ch)

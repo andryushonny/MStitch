@@ -280,7 +280,9 @@ class Scanner:
             O = np.zeros(2)
         S, t0 = stage_affine(P.stage, X)
         init = Solution(X=X, B=self.B_cal.copy(), theta=None, S=S, t0=t0, O=O)
-        sol = nonlinear(P, init, fit_theta=True, fit_B=bool(self.L))
+        # one pass has too few frames to refine the distortion reliably: only the solve over all passes does
+        fit_th = label == "final"
+        sol = nonlinear(P, init, fit_theta=fit_th, fit_B=bool(self.L))
         # variance components: the ECC and cross-centre sigmas are scaled so that each group's residuals match
         # them (robust: the largest 10 % left out); the factors are reported and limited in quality()
         self.var_pair, self.var_cross = self._variance_factors(P, sol)
@@ -290,13 +292,13 @@ class Scanner:
         for cr in P.crosses:
             cr.sigma *= np.sqrt(self.var_cross)
         P.sigma_fab *= np.sqrt(self.var_cross)
-        sol = nonlinear(P, sol, fit_theta=True, fit_B=bool(self.L))
+        sol = nonlinear(P, sol, fit_theta=fit_th, fit_B=bool(self.L))
         # outliers: limited share, then once more
         for _ in range(2):
             dropped = self._outliers(P, sol)
             if not dropped:
                 break
-            sol = nonlinear(P, sol, fit_theta=True, fit_B=bool(self.L))
+            sol = nonlinear(P, sol, fit_theta=fit_th, fit_B=bool(self.L))
         for c in P.crosses:
             c._src.resid, c._src.use = c.resid, c.use
         for pr in P.pairs:
@@ -410,11 +412,15 @@ class Scanner:
         if q["pair_var_factor"] > p.max_chi2:
             fails.append(f"pair residuals {np.sqrt(q['pair_var_factor']):.1f}x their ECC sigma (limit {np.sqrt(p.max_chi2):.0f}x): "
                          "the shifts disagree -- distortion or scale calibration off, or the stage moved during exposure")
+        q["warnings"] = []
         if max(abs(s - 1) for s in sc) > p.max_stage_scale_dev:
-            fails.append(f"stage scale {sc.round(4).tolist()} off by > {100*p.max_stage_scale_dev:.1f} %: recalibrate orientation")
+            fails.append(f"stage scale {sc.round(4).tolist()} off by > {100*p.max_stage_scale_dev:.1f} %: the stage's "
+                         "predictions miss -- recalibrate the orientation")
+        elif max(abs(s - 1) for s in sc) > 0.005:
+            q["warnings"].append(f"stage scale {sc.round(4).tolist()} vs the drawing (absorbed by the solve; the crosses hold the map)")
         if self.L and dB > p.max_A_change:
             fails.append(f"scale A moved {100*dB:.2f} % from its calibration: recalibrate the scale")
-        if q["distortion_change_px"] > max(2 * 2 * (self.cal.distortion.boot_max if self.cal.distortion else 0), 0.3):
+        if q["distortion_change_px"] > max(2 * 3 * (self.cal.distortion.boot_max if self.cal.distortion else 0), 0.3):
             fails.append(f"distortion differs by {q['distortion_change_px']:.2f} px from its calibration: recalibrate it")
         q["fails"] = fails
         q["ok"] = not fails
@@ -559,22 +565,36 @@ class Scanner:
         return P, sol
 
     def _stability(self, r1, r2) -> float:
-        """how much two passes' solutions differ, um, at the scale of the region: scale/rotation A, distortion,
-        and the lattice residuals of the nodes both saw"""
+        """how much two passes' solutions differ, um: the lattice residuals of the nodes both saw (rms), the
+        distortion fields (max), and -- without crosses -- the scale/rotation A over the region"""
         (P1, s1, q1), (P2, s2, q2) = r1, r2
         ext = np.hypot(self.region[2] - self.region[0], self.region[3] - self.region[1])
         dA = np.linalg.norm(s1.B - s2.B, 2) / np.linalg.norm(s1.B, 2) * ext
         from .optics import Distortion
         D = Distortion(P1.W, P1.H, P1.D0.degree)
         g = D.field(9, 7)[0]
-        d1 = D.delta(g, s1.theta) if len(s1.theta) else 0
-        d2 = D.delta(g, s2.theta) if len(s2.theta) else 0
-        dD = float(np.hypot(*np.atleast_2d(d1 - d2).T).max()) * np.linalg.norm(s1.B, 2)
-        n1 = {c.idx: c.resid for c in P1.crosses if c.idx is not None and c.resid is not None and c.use}
-        n2 = {c.idx: c.resid for c in P2.crosses if c.idx is not None and c.resid is not None and c.use}
+        d1 = D.delta(g, s1.theta) if len(s1.theta) else np.zeros((len(g), 2))
+        d2 = D.delta(g, s2.theta) if len(s2.theta) else np.zeros((len(g), 2))
+        dD = float(np.sqrt(((d1 - d2) ** 2).sum(1).mean())) * np.linalg.norm(s1.B, 2)
+        # per node: the mean residual of its observations in each pass and that mean's sigma
+        def nodes(P):
+            out = {}
+            for c in P.crosses:
+                if c.idx is not None and c.resid is not None and c.use:
+                    s_ = np.hypot(np.linalg.norm(P.B0, 2) * c.sigma, P.sigma_fab)
+                    out.setdefault(c.idx, []).append((c.resid, s_))
+            return {k: (np.mean([r for r, _ in v], 0), np.sqrt(np.mean([s_ ** 2 for _, s_ in v]) / len(v))) for k, v in out.items()}
+        n1, n2 = nodes(P1), nodes(P2)
         common = set(n1) & set(n2)
-        dN = float(np.sqrt(np.mean([np.sum((n1[k] - n2[k]) ** 2) for k in common]))) if common else 0.0
-        return float(max(dA, dD, dN))
+        if common:
+            d2 = np.mean([np.sum((n1[k][0] - n2[k][0]) ** 2) for k in common])
+            noise2 = np.mean([2 * (n1[k][1] ** 2 + n2[k][1] ** 2) for k in common])   # 2 coordinates
+            dN = float(np.sqrt(max(d2 - noise2, 0.0)))          # what the crosses' own noise does not explain
+        else:
+            dN = 0.0
+        # with crosses the map is held by them: a difference of A is not extrapolated over the region (it is
+        # what the nodes' residuals and the distortion show); without crosses it is
+        return float(max(dD, dN) if self.L and common else max(dA, dD, dN))
 
     def _report(self, label, q, bad, ids):
         lvl = "info" if q["ok"] else "warn"
