@@ -1,0 +1,191 @@
+"""The map and what goes with it.
+
+out/
+  manifest.json   size, um_per_px, origin, stage_from_px, lattice_from_px, tiles, quality, status
+  tiles/*.png     RGBA 2048 x 2048, every map pixel from the frame whose centre is nearest (no ghosting)
+  crosses.csv     every cross: map px, drawing um (relative to the lattice), node, residual, status
+  poses.csv       every frame: stage reading, solved position, sigma, taken again or not
+  preview.png     the map, smaller, crosses marked (green used, blue held out, red rejected), bad frames red
+  uncertainty.png sigma of every frame's position
+  report.json     all numbers
+"""
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+from .backend import asnp, asxp, ndi, xp
+from .optics import frame_geom
+
+
+def _footprint(X, B, W, H):
+    c, _ = frame_geom(W, H)
+    corners = np.array([[0, 0], [W - 1, 0], [0, H - 1], [W - 1, H - 1]], float) - c
+    return X[:, None, :] + corners @ B.T
+
+
+def render_all(sc, P, sol, q, ids, tile=2048, preview_max=3000) -> dict:
+    out = Path(sc.out)
+    status = "ok" if q["ok"] else "failed"
+    folder = out if q["ok"] else out / "FAILED_preview"
+    (folder / "tiles").mkdir(parents=True, exist_ok=True)
+    W, H = P.W, P.H
+    c, _ = frame_geom(W, H)
+    B = sol.B
+    A = np.linalg.inv(B)
+    um_px = float(np.sqrt(abs(np.linalg.det(B))))
+    fp = _footprint(sol.X, B, W, H).reshape(-1, 2)
+    lo, hi = fp.min(0), fp.max(0)
+    size = np.ceil((hi - lo) / um_px).astype(int) + 1
+    origin = lo
+    colour = sc.colour
+    # grey scaling from a sample of frames
+    smp = np.concatenate([sc.store.grey(k)[::8, ::8].ravel() for k in ids[:: max(1, len(ids) // 20)]])
+    g_lo, g_hi = np.percentile(smp, [0.5, 99.5])
+
+    def frame_img(k):
+        if colour:
+            r = sc.store.rgb(k)
+            if r is not None:
+                return r.astype(np.float32)
+        g = (sc.store.grey(k) - g_lo) / (g_hi - g_lo) * 255
+        return np.repeat(g[..., None], 3, -1)
+
+    X = sol.X
+    names = []
+    small = max(1, int(np.ceil(max(size) / preview_max)))
+    prev = np.zeros((size[1] // small + 1, size[0] // small + 1, 3), np.uint8)
+    for ty, y0 in enumerate(range(0, size[1], tile)):
+        for tx, x0 in enumerate(range(0, size[0], tile)):
+            w, h = min(tile, size[0] - x0), min(tile, size[1] - y0)
+            t_lo = origin + um_px * np.array([x0, y0])
+            t_hi = origin + um_px * np.array([x0 + w, y0 + h])
+            ff = np.array([k for k in range(len(ids))
+                           if (fp[4 * k:4 * k + 4].max(0) >= t_lo).all() and (fp[4 * k:4 * k + 4].min(0) <= t_hi).all()])
+            if not len(ff):
+                continue
+            vv, uu = xp.mgrid[0:h, 0:w].astype(xp.float32)
+            wx = float(t_lo[0]) + um_px * uu
+            wy = float(t_lo[1]) + um_px * vv
+            best = xp.full((h, w), 1e30, xp.float32)
+            own = xp.full((h, w), -1, xp.int32)
+            img = xp.zeros((h, w, 3), xp.float32)
+            for k in ff:
+                qx = A[0, 0] * (wx - X[k, 0]) + A[0, 1] * (wy - X[k, 1]) + c[0]
+                qy = A[1, 0] * (wx - X[k, 0]) + A[1, 1] * (wy - X[k, 1]) + c[1]
+                inside = (qx >= 0) & (qx <= W - 1) & (qy >= 0) & (qy <= H - 1)
+                d = (wx - X[k, 0]) ** 2 + (wy - X[k, 1]) ** 2
+                sel = inside & (d < best)
+                if not bool(sel.any()):
+                    continue
+                best = xp.where(sel, d, best)
+                own = xp.where(sel, k, own)
+                fi = asxp(frame_img(ids[k]))
+                for ch in range(3):
+                    v = ndi.map_coordinates(fi[..., ch], xp.stack([qy, qx]), order=1, mode="nearest")
+                    img[..., ch] = xp.where(sel, v, img[..., ch])
+            rgba = xp.concatenate([xp.clip(img, 0, 255), xp.where(own >= 0, 255, 0)[..., None].astype(xp.float32)], -1)
+            rgba = asnp(rgba).astype(np.uint8)
+            name = f"tiles/{ty}_{tx}.png"
+            Image.fromarray(rgba, "RGBA").save(folder / name)
+            names.append({"file": name, "x": x0, "y": y0})
+            sm = rgba[::small, ::small, :3]
+            prev[y0 // small:y0 // small + sm.shape[0], x0 // small:x0 // small + sm.shape[1]] = sm
+    # ---- crosses and frames
+    S_inv = np.linalg.inv(sol.S)
+    to_px = lambda wpt: (np.asarray(wpt) - origin) / um_px
+    crows = []
+    for cr in P.crosses:
+        wpt = sol.X[cr.frame] + B @ (cr.q - c)
+        st = ("held out" if cr.hold else "used") if (cr.idx is not None and cr.use) else (
+            "outlier" if cr.idx is not None else "not a cross")
+        u, v = to_px(wpt)
+        crows.append(dict(u=round(u, 3), v=round(v, 3), x_um=round(wpt[0] - sol.O[0], 4), y_um=round(wpt[1] - sol.O[1], 4),
+                          i=cr.idx[0] if cr.idx else "", j=cr.idx[1] if cr.idx else "",
+                          resid_um=round(float(np.hypot(*cr.resid)), 4) if cr.resid is not None and cr.idx else "",
+                          sigma_px=round(2 * cr.sigma, 4), frame=ids[cr.frame], status=st, flags=cr.flags.strip()))
+    _csv(folder / "crosses.csv", crows)
+    bad = sc.bad_frames(P, sol, ids)
+    prow = []
+    for n, k in enumerate(ids):
+        m = sc.store.meta[k]
+        prow.append(dict(id=k, tag=m["tag"], row=m["row"], col=m["col"], x_um=m["stage"][0], y_um=m["stage"][1],
+                         X_um=round(sol.X[n, 0], 4), Y_um=round(sol.X[n, 1], 4),
+                         sigma_um=round(float(sol.sigma_X[n]), 4) if sol.sigma_X is not None else "",
+                         sharp=round(m["sharp"], 3), bad=bad.get(n, "")))
+    _csv(folder / "poses.csv", prow)
+    # preview with marks
+    im = Image.fromarray(prev)
+    dr = ImageDraw.Draw(im)
+    col = {"used": (0, 220, 0), "held out": (40, 120, 255), "outlier": (255, 0, 0), "not a cross": (255, 160, 0)}
+    for r in crows:
+        x, y = r["u"] / small, r["v"] / small
+        dr.ellipse([x - 3, y - 3, x + 3, y + 3], outline=col[r["status"]], width=2)
+    fpk = _footprint(sol.X, B, W, H)
+    for n in bad:
+        pts = [tuple(to_px(fpk[n, i]) / small) for i in (0, 1, 3, 2, 0)]
+        dr.line(pts, fill=(255, 0, 0), width=3)
+    for pr in P.pairs:
+        if not pr.ok:
+            a, b = to_px(sol.X[pr.a]) / small, to_px(sol.X[pr.b]) / small
+            dr.line([tuple(a), tuple(b)], fill=(255, 0, 0), width=2)
+    im.save(folder / "preview.png")
+    # uncertainty map
+    unc = np.zeros(prev.shape[:2], np.float32)
+    if sol.sigma_X is not None:
+        for n in range(len(ids)):
+            u0, v0 = (fpk[n].min(0) - origin) / um_px / small
+            u1, v1 = (fpk[n].max(0) - origin) / um_px / small
+            unc[int(v0):int(v1), int(u0):int(u1)] = np.maximum(unc[int(v0):int(v1), int(u0):int(u1)], sol.sigma_X[n])
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(figsize=(8, 8 * unc.shape[0] / max(unc.shape[1], 1) + 0.6))
+    hm = ax.imshow(np.where(unc > 0, unc * 1000, np.nan), cmap="magma_r")
+    ax.set_title("position uncertainty of the frames, nm"); ax.axis("off")
+    fig.colorbar(hm, ax=ax, fraction=0.03)
+    fig.savefig(folder / "uncertainty.png", dpi=110, bbox_inches="tight"); plt.close(fig)
+    # manifest
+    stage_from_px = np.column_stack([S_inv * um_px, S_inv @ (origin - sol.t0)])
+    man = dict(size=[int(size[0]), int(size[1])], level=2, origin=origin.tolist(), um_per_px=um_px,
+               stage_from_px=stage_from_px.tolist(),
+               lattice_from_px=[[um_px, 0, float(origin[0] - sol.O[0])], [0, um_px, float(origin[1] - sol.O[1])]],
+               lattice=sc.lattice, tile=tile, tiles=names, quality=q, status=status, objective=sc.obj,
+               mstitch="2.0.0")
+    (folder / "manifest.json").write_text(json.dumps(man, indent=1, default=_js), encoding="utf-8")
+    worst = sorted([pr for pr in P.pairs if pr.s is not None], key=lambda p: (p.ok, p.psr))[:8]
+    best = sorted([pr for pr in P.pairs if pr.ok], key=lambda p: -p.psr)[:3]
+    report = dict(status=status, quality=q, out=str(folder), preview=str(folder / "preview.png"),
+                  uncertainty=str(folder / "uncertainty.png"), n_frames=len(ids),
+                  crosses=dict(used=sum(r["status"] == "used" for r in crows), held=sum(r["status"] == "held out" for r in crows),
+                               rejected=sum(r["status"] in ("outlier", "not a cross") for r in crows)),
+                  pairs=[dict(a=ids[pr.a], b=ids[pr.b], psr=pr.psr, rho=pr.rho, ok=pr.ok, why=pr.why,
+                              peak=list(pr.peak), chi=float(sol.pair_chi[k]) if sol.pair_chi is not None else None)
+                         for k, pr in enumerate(P.pairs)],
+                  bad_frames={int(ids[n]): w for n, w in bad.items()},
+                  log=sc.log[-200:])
+    (folder / "report.json").write_text(json.dumps(report, indent=1, default=_js), encoding="utf-8")
+    report["windows"] = dict(worst=[(ids[p.a], ids[p.b], p.psr, p.window) for p in worst if p.window is not None],
+                             best=[(ids[p.a], ids[p.b], p.psr, p.window) for p in best if p.window is not None])
+    return report
+
+
+def _csv(path, rows):
+    if not rows:
+        Path(path).write_text("")
+        return
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        w.writeheader(); w.writerows(rows)
+
+
+def _js(o):
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    if isinstance(o, (np.floating, np.integer)):
+        return o.item()
+    return str(o)

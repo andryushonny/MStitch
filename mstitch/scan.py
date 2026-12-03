@@ -1,0 +1,596 @@
+r"""A scan, from the gate to the confirmed map.
+
+    sc = Scanner(m, objective="10x", region=(x0, y0, x1, y1), lattice="el56", out="scans/chip7")
+    result = sc.run()            # events go to sc.on_event (JSON lines on the command line)
+
+1  gate: every calibration of the objective present and fresh (calib.Calibration.check), the lattice chosen, the
+   temporary space within the budget -- otherwise refused before the stage moves.
+2  pass: the snake; frames prepared on the GPU while the stage moves (dark, flat, half-size grey, distortion) and
+   registered in batches as soon as both frames of a pair are in.  After the first rows the pairs are checked:
+   if too many fail (focus, exposure, an empty substrate), the scan stops at once and says why.
+3  zero approximation: linear least squares, pairs + stage.
+4  crosses found in every frame, put into the drawing's coordinates, named by the lattice; candidates off the
+   lattice are not crosses; 15 % of the nodes kept out for validation.  Linear again with the crosses.
+5  nonlinear least squares with every term (frames, scale A, distortion, stage scale/rotation, shift), outliers
+   out (limited), repeated.
+6  quality: held-out crosses vs the lattice, chi^2 of pairs and crosses, outlier shares, physics (stage scale,
+   change of A and of the distortion vs the calibration).  Bad frames -> the same snake shifted a little in X
+   takes them again; repeated up to max_reshoot_rounds.
+7  stability: another pass with the grid shifted and the snake from the opposite corner; both must agree within
+   stability_um; up to max_passes.  Then one solve over all frames.
+8  map + crosses + uncertainty map + summary; the temporary frames are deleted.  If the limits are not met the
+   scan is reported as FAILED and no map is offered as the result.
+"""
+from __future__ import annotations
+
+import json
+import queue
+import shutil
+import tempfile
+import threading
+import time
+from dataclasses import asdict, replace
+from pathlib import Path
+
+import numpy as np
+
+from . import backend
+from .backend import asnp, asxp, xp
+from .calib import Calibration, NotReady
+from .config import Params, objective_key
+from .crosses import LATTICES, assign, detect
+from .optics import frame_geom
+from .plan import Variant, shifted, snake
+from .prep import Prep, saturation, sharpness
+from .register import Pair, find_pairs, register_pairs
+from .solve import Problem, Solution, linear, nonlinear, stage_affine
+
+
+class ScanFailed(RuntimeError):
+    pass
+
+
+# ----------------------------------------------------------------------------- temporary frames
+class FrameStore:
+    """prepared frames on disk (float16 grey, uint8 RGB), with a small cache; deleted at the end"""
+
+    def __init__(self, budget_gb: float, root: Path | None = None):
+        self.dir = Path(tempfile.mkdtemp(prefix="mstitch_", dir=root))
+        self.budget = budget_gb * 2**30
+        self.bytes = 0
+        self.meta = []                     # per frame: dict(id, stage, cmd, row, col, pass, sharp)
+        self._cache: dict = {}
+        self._lock = threading.Lock()
+
+    def add(self, g, rgb, meta) -> int:
+        k = len(self.meta)
+        g16 = asnp(g).astype(np.float16)
+        np.save(self.dir / f"g{k:05d}.npy", g16)
+        self.bytes += g16.nbytes
+        if rgb is not None:
+            r8 = asnp(rgb)
+            np.save(self.dir / f"c{k:05d}.npy", r8)
+            self.bytes += r8.nbytes
+        if self.bytes > self.budget:
+            raise ScanFailed(f"temporary frames exceed the budget ({self.budget/2**30:.1f} GB): scan a smaller region")
+        self.meta.append(dict(meta, id=k))
+        return k
+
+    def grey(self, k):
+        with self._lock:
+            if k not in self._cache:
+                if len(self._cache) > 64:
+                    self._cache.pop(next(iter(self._cache)))
+                self._cache[k] = np.load(self.dir / f"g{k:05d}.npy").astype(np.float32)
+            return self._cache[k]
+
+    def rgb(self, k):
+        f = self.dir / f"c{k:05d}.npy"
+        return np.load(f) if f.exists() else None
+
+    def cleanup(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+        self._cache.clear()
+
+
+# ----------------------------------------------------------------------------- the scan
+class Scanner:
+    def __init__(self, m, objective, region, lattice: str, out, params: Params | None = None, on_event=None,
+                 interactive: bool = True, cal: Calibration | None = None, colour: bool = True):
+        self.m = m
+        self.obj = objective_key(objective)
+        self.region = tuple(map(float, region))
+        self.lattice = lattice
+        self.L = LATTICES.get(lattice) if lattice else None
+        self.out = Path(out)
+        self.p = params or Params.load(self.obj)
+        self.cal = cal or Calibration(self.obj)
+        self.on_event = on_event or (lambda e: print(json.dumps(e, ensure_ascii=False), flush=True))
+        self.interactive = interactive
+        self.colour = colour
+        self.pairs: list[Pair] = []
+        self.crosses = []
+        self.log = []
+        self.t0 = time.time()
+
+    # ---- events
+    def emit(self, level, code, msg, **data):
+        e = dict(event=code, level=level, msg=msg, t=round(time.time() - self.t0, 1), **data)
+        self.log.append(e)
+        self.on_event(e)
+
+    # ---- 1 gate
+    def gate(self):
+        exp = float(self.m.camera.exposure_ms)
+        light = int(self.m.light.level)
+        ok, checks = self.cal.ready(exposure_ms=exp, light_level=light, region=self.region, lattice=self.lattice)
+        for c in checks:
+            self.emit("info" if c.ok and not c.warn else ("warn" if c.ok else "error"), "gate", str(c), item=c.item, ok=c.ok)
+        if not ok:
+            raise NotReady(checks)
+        W, H = self.cal.frame_size
+        plan0, _ = snake(self.region, self.cal.M, W, H, self.p.overlap)
+        per = (W // 2) * (H // 2) * (2 + (3 if self.colour else 0))
+        need = len(plan0) * per * (self.p.max_passes * 1.3)
+        if need > self.p.temp_budget_gb * 2**30:
+            if self.colour and len(plan0) * (W // 2) * (H // 2) * 2 * self.p.max_passes * 1.3 <= self.p.temp_budget_gb * 2**30:
+                self.colour = False
+                self.emit("warn", "gate", "map will be grey: colour frames would not fit the temporary budget")
+            else:
+                raise ScanFailed(f"{len(plan0)} frames x {self.p.max_passes} passes need {need/2**30:.1f} GB > "
+                                 f"{self.p.temp_budget_gb} GB budget: scan a smaller region")
+        self.emit("info", "plan", f"{len(plan0)} frames per pass, up to {self.p.max_passes} passes", frames=len(plan0),
+                  backend=backend.info())
+
+    # ---- 2 acquisition (prep + registration in a worker, on the GPU, while the stage moves)
+    def capture(self, plan, tag: str, early_check=True):
+        W, H = self.cal.frame_size
+        Mh = self.cal.M_half
+        q: queue.Queue = queue.Queue(maxsize=8)
+        new_ids = []
+        sent = [0]
+        err = []
+
+        def worker():
+            while True:
+                item = q.get()
+                if item is None:
+                    return
+                try:
+                    raw, meta = item
+                    g = self.prep(raw)
+                    meta["sharp"] = sharpness(g)
+                    rgb = self.prep.rgb(raw) if self.colour else None
+                    k = self.store.add(g, rgb, meta)
+                    new_ids.append(k)
+                except Exception as e:                          # noqa: BLE001
+                    err.append(e)
+
+        th = threading.Thread(target=worker, daemon=True)
+        th.start()
+        rows_done = set()
+        b = self.p.back_um
+        for n, (j, i, x, y) in enumerate(plan):
+            if err:
+                break
+            z = self.cal.plane_z(x, y)
+            self.m.goto(x=x - b, y=y - b, z=z)
+            f = self.m.snap(x=x, y=y, z=z, settle_ms=self.p.settle_ms)
+            raw = f.raw()
+            if self.p.average > 1:
+                acc = raw.astype(np.float32)
+                for _ in range(self.p.average - 1):
+                    acc += self.m.snap().raw()
+                raw = acc / self.p.average
+            if n == 0:
+                s = saturation(raw)
+                if not s["ok"]:
+                    q.put(None)
+                    raise ScanFailed(f"saturated at the first frame (p99.9 = {100*s['p999_frac']:.0f} % of full scale): "
+                                     "recalibrate the exposure")
+            q.put((raw, dict(cmd=[x, y, z], stage=list(f.xyz_um[:2]), row=j, col=i, tag=tag, t=time.time())))
+            sent[0] += 1
+            self.emit("info", "frame", f"{tag}: {n + 1}/{len(plan)}", done=n + 1, total=len(plan))
+            if early_check and j not in rows_done:
+                rows_done.add(j)
+                if len(rows_done) == self.p.early_check_rows + 1:
+                    t_w = time.time()
+                    while len(new_ids) + len(err) < sent[0] and time.time() - t_w < 60:
+                        time.sleep(0.02)
+                    self._early_check(list(new_ids))
+        q.put(None)
+        th.join()
+        if err:
+            raise ScanFailed(f"frame preparation failed: {err[0]}")
+        return new_ids
+
+    def _early_check(self, ids):
+        ids = [k for k in ids if k < len(self.store.meta)]
+        if len(ids) < 3:
+            return
+        prs = self._pairs_among(ids)
+        register_pairs(prs, self.store.grey, self.p, self.R)
+        if not prs:
+            return
+        bad = np.mean([not pr.ok for pr in prs])
+        sh = np.array([self.store.meta[k]["sharp"] for k in ids])
+        ref = self.cal.items.get("focus", {}).get("sharpness")
+        msg = f"first rows: {100*(1-bad):.0f} % of {len(prs)} pairs good"
+        if ref:
+            msg += f", sharpness {np.median(sh)/ref:.2f} of the focus calibration"
+        self.emit("info", "early", msg)
+        if bad > self.p.early_max_bad:
+            why = [f"{100*bad:.0f} % of the pairs fail after {self.p.early_check_rows} rows"]
+            if ref and np.median(sh) < 0.5 * ref:
+                why.append("frames much less sharp than at the focus calibration: the focus plane is off")
+            why.append("worst pairs: " + "; ".join(f"{pr.a}-{pr.b} {pr.why}" for pr in sorted(prs, key=lambda p: p.rho)[:3]))
+            raise ScanFailed("stopped early: " + ". ".join(why))
+
+    # ---- pairs
+    @property
+    def R(self):
+        rep = self.p.stage_sigma_um * 3 + self.p.back_um * 0
+        return int(np.ceil(np.abs(self.cal.M_half).max() * (rep + 2.0) + self.p.search_margin_px))
+
+    def _pred_pos(self, ids):
+        st = np.array([self.store.meta[k]["stage"] for k in ids])
+        return st @ self.cal.M_half.T
+
+    def _pairs_among(self, ids, only_with=None):
+        W, H = self.cal.frame_size
+        prs = find_pairs(self._pred_pos(ids), W // 2, H // 2, self.p.min_overlap, ids=ids)
+        if only_with is not None:
+            s = set(only_with)
+            prs = [p for p in prs if p.a in s or p.b in s]
+        return prs
+
+    # ---- 3-5 solve
+    def problem(self, ids, with_crosses=True, fit_B=True) -> Problem:
+        W, H = self.cal.frame_size
+        idmap = {k: n for n, k in enumerate(ids)}
+        prs = []
+        for pr in self.pairs:
+            if pr.a in idmap and pr.b in idmap and pr.s is not None:
+                q = Pair(idmap[pr.a], idmap[pr.b], pr.pred, pr.s, pr.cov, pr.psr, pr.rho, pr.ok, pr.why, pr.sub, pr.peak)
+                q._src = pr
+                prs.append(q)
+        crs = []
+        if with_crosses:
+            for c in self.crosses:
+                if c.frame in idmap:
+                    c2 = replace(c, frame=idmap[c.frame])
+                    c2._src = c
+                    crs.append(c2)
+        D = self.cal.distortion
+        P = Problem(W // 2, H // 2, np.array([self.store.meta[k]["stage"] for k in ids]), self.B_cal,
+                    0.02 if fit_B else 1e-9, D, self.p.stage_sigma_um, self.L["pitch"] if self.L else 0.0,
+                    0.02 if self.lattice == "el56" else 0.1, prs, crs, self.p.distortion_prior, self.p.loss, self.p.f_scale)
+        return P
+
+    def solve(self, ids, label):
+        P = self.problem(ids)
+        S0 = self.B_cal @ self.cal.M_half
+        X, _ = linear(P, S0)
+        self.emit("info", "solve", f"{label}: zero approximation (pairs + stage)")
+        # crosses
+        if self.L:
+            self._name_crosses(P, X, ids)
+            X, O = linear(P, S0, use_crosses=True)
+        else:
+            O = np.zeros(2)
+        S, t0 = stage_affine(P.stage, X)
+        init = Solution(X=X, B=self.B_cal.copy(), theta=None, S=S, t0=t0, O=O)
+        sol = nonlinear(P, init, fit_theta=True, fit_B=bool(self.L))
+        # variance components: the ECC and cross-centre sigmas are scaled so that each group's residuals match
+        # them (robust: the largest 10 % left out); the factors are reported and limited in quality()
+        self.var_pair, self.var_cross = self._variance_factors(P, sol)
+        for pr in P.pairs:
+            pr.cov = pr.cov * self.var_pair
+            pr.sub = [(x, s_, c_ * self.var_pair) for (x, s_, c_) in pr.sub]
+        for cr in P.crosses:
+            cr.sigma *= np.sqrt(self.var_cross)
+        P.sigma_fab *= np.sqrt(self.var_cross)
+        sol = nonlinear(P, sol, fit_theta=True, fit_B=bool(self.L))
+        # outliers: limited share, then once more
+        for _ in range(2):
+            dropped = self._outliers(P, sol)
+            if not dropped:
+                break
+            sol = nonlinear(P, sol, fit_theta=True, fit_B=bool(self.L))
+        for c in P.crosses:
+            c._src.resid, c._src.use = c.resid, c.use
+        for pr in P.pairs:
+            pr._src.ok, pr._src.why = pr.ok, pr.why
+        return P, sol
+
+    @staticmethod
+    def _variance_factors(P, sol):
+        def trimmed(v):
+            v = np.sort(v[np.isfinite(v)])
+            return float(np.mean(v[:max(1, int(0.9 * len(v)))])) if len(v) else 1.0
+        okp = np.array([pr.ok for pr in P.pairs], bool)
+        fp = trimmed(sol.pair_chi[okp] ** 2) if okp.any() else 1.0
+        used = [c for c in P.crosses if c.use and not c.hold and c.idx is not None and c.resid is not None]
+        if used:
+            sig = np.array([np.hypot(np.linalg.norm(P.B0, 2) * c.sigma, P.sigma_fab) for c in used])
+            fc = trimmed((np.hypot(*np.array([c.resid for c in used]).T) / sig) ** 2 / 2)
+        else:
+            fc = 1.0
+        return max(fp, 1.0), max(fc, 1.0)
+
+    def _name_crosses(self, P, X, ids):
+        c, _ = frame_geom(P.W, P.H)
+        if not P.crosses:
+            return
+        Wd = np.array([X[cr.frame] + P.B0 @ (cr.q - c) for cr in P.crosses])
+        tol = self.p.lattice_tol_frac * P.pitch
+        O, idx, res, ok = assign(Wd, P.pitch, tol)
+        nodes = {}
+        for cr, i, k in zip(P.crosses, idx, ok):
+            cr.idx = tuple(int(v) for v in i) if k else None
+            cr.use = bool(k)
+            if k:
+                nodes.setdefault(cr.idx, []).append(cr)
+        # held out: a share of the nodes (all observations of a node), fixed by its index (same in every solve)
+        for node, lst in nodes.items():
+            h = (hash(node) % 1000) / 1000 < self.p.cross_holdout
+            for cr in lst:
+                cr.hold = h
+        for cr in P.crosses:
+            cr._src.idx, cr._src.use, cr._src.hold = cr.idx, cr.use, cr.hold
+        n_off = int((~ok).sum())
+        self.emit("info", "crosses", f"{len(nodes)} lattice nodes, {int(ok.sum())} observations, {n_off} candidates off "
+                  f"the lattice (not crosses)", nodes=len(nodes), off=n_off)
+
+    def _outliers(self, P, sol):
+        dropped = 0
+        chi = sol.pair_chi
+        okp = np.array([pr.ok for pr in P.pairs])
+        lim = max(int(self.p.max_pair_outliers * okp.sum()), 1)
+        order = np.argsort(-np.nan_to_num(chi))
+        for k in order[:lim]:
+            if P.pairs[k].ok and chi[k] > 5:
+                P.pairs[k].ok, P.pairs[k].why = False, f"outlier chi {chi[k]:.1f}"
+                dropped += 1
+        if P.crosses:
+            sig = np.array([np.hypot(np.linalg.norm(P.B0, 2) * c.sigma, P.sigma_fab) for c in P.crosses])
+            r = np.array([np.hypot(*c.resid) if c.resid is not None else 0 for c in P.crosses]) / sig
+            used = np.array([c.use and not c.hold and c.idx is not None for c in P.crosses])
+            lim = max(int(self.p.max_cross_outliers * used.sum()), 1)
+            for k in np.argsort(-r)[:lim]:
+                if used[k] and r[k] > 5:
+                    P.crosses[k].use = False
+                    P.crosses[k].flags += " outlier"
+                    dropped += 1
+        return dropped
+
+    # ---- 6 quality
+    def quality(self, P: Problem, sol: Solution) -> dict:
+        p = self.p
+        q = {}
+        okp = np.array([pr.ok for pr in P.pairs])
+        q["pairs"] = int(len(P.pairs)); q["pairs_ok"] = int(okp.sum())
+        q["pair_outliers"] = float(np.mean([("outlier" in pr.why) for pr in P.pairs])) if P.pairs else 0
+        q["chi2_pairs"] = sol.chi2_pairs
+        q["pair_var_factor"] = float(getattr(self, "var_pair", 1.0))
+        q["cross_var_factor"] = float(getattr(self, "var_cross", 1.0))
+        cr = P.crosses
+        used = [c for c in cr if c.use and not c.hold and c.idx is not None]
+        hold = [c for c in cr if c.hold and c.idx is not None]
+        q["crosses_used"] = len(used); q["crosses_held"] = len(hold)
+        q["nodes"] = len({c.idx for c in cr if c.idx is not None})
+        q["cross_outliers"] = float(np.mean(["outlier" in c.flags for c in cr if c.idx is not None])) if used else 0
+        q["chi2_crosses"] = sol.chi2_cross
+        hr = np.array([c.resid for c in hold if c.resid is not None and np.all(np.isfinite(c.resid))]).reshape(-1, 2)
+        q["holdout_rms_um"] = float(np.sqrt((hr ** 2).sum(1).mean())) if len(hr) else np.nan
+        ur = np.array([c.resid for c in used if c.resid is not None]).reshape(-1, 2)
+        q["cross_rms_um"] = float(np.sqrt((ur ** 2).sum(1).mean())) if len(ur) else np.nan
+        sc = np.linalg.svd(sol.S, compute_uv=False)
+        q["stage_scale"] = sc.tolist()
+        q["stage_rot_deg"] = float(np.degrees(np.arctan2(sol.S[1, 0], sol.S[0, 0])))
+        dB = np.linalg.norm(sol.B - self.B_cal) / np.linalg.norm(self.B_cal)
+        q["A_change"] = float(dB)
+        from .optics import Distortion
+        D = Distortion(P.W, P.H, P.D0.degree)
+        q["distortion_change_px"] = float(2 * np.hypot(*D.delta(D.field()[0], sol.theta).T).max()) if len(sol.theta) else 0.0
+        q["sigma_frame_um_max"] = float(np.nanmax(sol.sigma_X)) if sol.sigma_X is not None else np.nan
+        px_um = float(np.sqrt(abs(np.linalg.det(np.linalg.inv(sol.B)))))
+        q["px_per_um_half"] = px_um
+        # verdict
+        fails = []
+        if self.L:
+            if not np.isfinite(q["holdout_rms_um"]):
+                fails.append("no held-out crosses to validate (no crosses found on the lattice)")
+            elif q["holdout_rms_um"] > p.target_um:
+                fails.append(f"held-out crosses {q['holdout_rms_um']:.3f} um > target {p.target_um} um")
+        if q["pair_outliers"] > p.max_pair_outliers:
+            fails.append(f"pair outliers {100*q['pair_outliers']:.1f} % > {100*p.max_pair_outliers:.0f} %")
+        if q["cross_outliers"] > p.max_cross_outliers:
+            fails.append(f"cross outliers {100*q['cross_outliers']:.1f} % > {100*p.max_cross_outliers:.0f} %")
+        if q["pair_var_factor"] > p.max_chi2:
+            fails.append(f"pair residuals {np.sqrt(q['pair_var_factor']):.1f}x their ECC sigma (limit {np.sqrt(p.max_chi2):.0f}x): "
+                         "the shifts disagree -- distortion or scale calibration off, or the stage moved during exposure")
+        if max(abs(s - 1) for s in sc) > p.max_stage_scale_dev:
+            fails.append(f"stage scale {sc.round(4).tolist()} off by > {100*p.max_stage_scale_dev:.1f} %: recalibrate orientation")
+        if self.L and dB > p.max_A_change:
+            fails.append(f"scale A moved {100*dB:.2f} % from its calibration: recalibrate the scale")
+        if q["distortion_change_px"] > max(2 * 2 * (self.cal.distortion.boot_max if self.cal.distortion else 0), 0.3):
+            fails.append(f"distortion differs by {q['distortion_change_px']:.2f} px from its calibration: recalibrate it")
+        q["fails"] = fails
+        q["ok"] = not fails
+        return q
+
+    def bad_frames(self, P: Problem, sol: Solution, ids) -> dict:
+        """frames to take again (local id -> why)"""
+        n = len(ids)
+        good = np.zeros(n, int)
+        chi_bad = np.zeros(n, int)
+        for k, pr in enumerate(P.pairs):
+            if pr.ok:
+                good[pr.a] += 1; good[pr.b] += 1
+            elif "outlier" in pr.why or pr.rho < self.p.min_rho:
+                chi_bad[pr.a] += 1; chi_bad[pr.b] += 1
+        has_cross = np.zeros(n, bool)
+        for c in P.crosses:
+            if c.use and c.idx is not None:
+                has_cross[c.frame] = True
+        out = {}
+        for k in range(n):
+            if good[k] == 0 and not has_cross[k]:
+                out[k] = "no good pair and no cross"
+            elif chi_bad[k] >= 2 and chi_bad[k] >= good[k]:
+                out[k] = f"{chi_bad[k]} bad pairs"
+        sx = sol.sigma_X
+        if sx is not None and np.isfinite(sx).any():
+            lim = max(3 * np.nanmedian(sx), self.p.target_um)
+            for k in np.nonzero(sx > lim)[0]:
+                out.setdefault(int(k), f"position uncertain ({sx[k]:.3f} um)")
+        return out
+
+    # ---- the whole scan
+    def run(self):
+        self.gate()
+        self.prep = Prep(self.cal)
+        self.B_cal = np.linalg.inv(self.cal.A_half)
+        self.store = FrameStore(self.p.temp_budget_gb)
+        try:
+            return self._run()
+        except (ScanFailed, NotReady) as e:
+            self.emit("error", "failed", str(e))
+            return dict(ok=False, error=str(e), log=self.log)
+        finally:
+            if not self.p.keep_frames:
+                self.store.cleanup()
+                self.emit("info", "cleanup", "temporary frames deleted")
+
+    def _run(self):
+        W, H = self.cal.frame_size
+        variants = [Variant((0, 0), 0, "pass 1"), Variant((0.37, 0.29), 3, "pass 2"),
+                    Variant((0.61, 0.13), 1, "pass 3"), Variant((0.19, 0.71), 2, "pass 4")]
+        passes = []                                     # (variant, ids)
+        results = []
+        for v in variants[:self.p.max_passes]:
+            plan, pitch = snake(self.region, self.cal.M, W, H, self.p.overlap, v)
+            ids = self.capture(plan, v.name, early_check=not passes)
+            self._register_new(ids)
+            pos = {(self.store.meta[k]["row"], self.store.meta[k]["col"]): k for k in ids}
+            # reshoot rounds: the same snake, a little to the side, only the bad frames
+            for r in range(self.p.max_reshoot_rounds + 1):
+                P, sol = self._solve_and_find(ids, v.name)
+                q = self.quality(P, sol)
+                bad = self.bad_frames(P, sol, ids)
+                self._report(v.name, q, bad, ids)
+                if not bad or r == self.p.max_reshoot_rounds:
+                    break
+                keep = {(self.store.meta[ids[k]]["row"], self.store.meta[ids[k]]["col"]) for k in bad}
+                dx = self.p.reshoot_shift_frac * pitch[0] * (r + 1)
+                rplan = shifted(plan, dx, keep)
+                self.emit("warn", "reshoot", f"{v.name}: taking {len(rplan)} frames again (snake shifted by {dx:.1f} um)",
+                          frames=[int(ids[k]) for k in bad], why={int(ids[k]): w for k, w in bad.items()})
+                new = self.capture(rplan, f"{v.name} reshoot {r + 1}", early_check=False)
+                self._register_new(new, against=ids)
+                ids = ids + new
+            passes.append((v, ids))
+            results.append((P, sol, q))
+            if len(passes) >= 2:
+                st = self._stability(results[-2], results[-1])
+                self.emit("info", "stability", f"passes {len(passes)-1} and {len(passes)} differ by {st:.3f} um "
+                          f"(limit {self.p.stability_um})", diff_um=st)
+                if st <= self.p.stability_um and q["ok"]:
+                    break
+        # one solve over all frames of all passes
+        all_ids = sorted({k for _, ids in passes for k in ids})
+        self._register_new(all_ids, cross_pass=True)
+        P, sol = self._solve_and_find(all_ids, "final")
+        q = self.quality(P, sol)
+        if len(passes) >= 2:
+            q["stability_um"] = self._stability(results[-2], results[-1])
+            if q["stability_um"] > self.p.stability_um:
+                q["fails"].append(f"passes disagree by {q['stability_um']:.3f} um > {self.p.stability_um} um")
+                q["ok"] = False
+        else:
+            q["fails"].append("only one pass: stability not shown (max_passes = 1)")
+            q["ok"] = False
+        self._report("final", q, {}, all_ids)
+        from .render import render_all
+        res = render_all(self, P, sol, q, all_ids)
+        if self.interactive:
+            from .summary import show_summary
+            decision, changed = show_summary(res, self.p, self.obj)
+            res["decision"] = decision
+            if decision == "decline" and changed:
+                self.p.updated(changed).save_overrides(self.obj)
+                self.emit("info", "params", "changed parameters saved for the next scan", changed=changed)
+        else:
+            res["decision"] = "confirm" if q["ok"] else "decline"
+        res["ok"] = bool(q["ok"]) and res["decision"] == "confirm"
+        (self.out / "result.json").write_text(json.dumps({k: v for k, v in res.items() if k != "figures"}, indent=1,
+                                                         default=_js), encoding="utf-8")
+        if q["ok"]:
+            self.emit("info", "done", f"map ready: {self.out}", out=str(self.out), quality=q)
+        else:
+            self.emit("error", "failed", "stitch FAILED the quality limits -- the map is not a result: " + "; ".join(q["fails"]),
+                      out=str(self.out), quality=q)
+        return res
+
+    def _register_new(self, ids, against=None, cross_pass=False):
+        have = {(p.a, p.b) for p in self.pairs}
+        base = list(ids) + (list(against) if against else [])
+        prs = [p for p in self._pairs_among(sorted(set(base)), only_with=None if cross_pass or against is None else ids)
+               if (p.a, p.b) not in have]
+        if prs:
+            t = time.time()
+            register_pairs(prs, self.store.grey, self.p, self.R)
+            self.pairs += prs
+            self.emit("info", "pairs", f"{len(prs)} pairs registered in {time.time()-t:.1f} s, "
+                      f"{sum(p.ok for p in prs)} good", n=len(prs))
+        # crosses in the new frames
+        if self.L:
+            seen = set(ids) | {p.a for p in prs} | {p.b for p in prs}
+            new_frames = sorted(seen - getattr(self, "_cross_done", set()))
+            if new_frames:
+                cs, self.polarity = detect(self.store.grey, new_frames, self.cal.A_half, self.lattice, self.p,
+                                           getattr(self, "polarity", self.cal.items.get("scale", {}).get("polarity", 0)))
+                self.crosses += cs
+                self._cross_done = getattr(self, "_cross_done", set()) | set(new_frames)
+
+    def _solve_and_find(self, ids, label):
+        P, sol = self.solve(ids, label)
+        return P, sol
+
+    def _stability(self, r1, r2) -> float:
+        """how much two passes' solutions differ, um, at the scale of the region: scale/rotation A, distortion,
+        and the lattice residuals of the nodes both saw"""
+        (P1, s1, q1), (P2, s2, q2) = r1, r2
+        ext = np.hypot(self.region[2] - self.region[0], self.region[3] - self.region[1])
+        dA = np.linalg.norm(s1.B - s2.B, 2) / np.linalg.norm(s1.B, 2) * ext
+        from .optics import Distortion
+        D = Distortion(P1.W, P1.H, P1.D0.degree)
+        g = D.field(9, 7)[0]
+        d1 = D.delta(g, s1.theta) if len(s1.theta) else 0
+        d2 = D.delta(g, s2.theta) if len(s2.theta) else 0
+        dD = float(np.hypot(*np.atleast_2d(d1 - d2).T).max()) * np.linalg.norm(s1.B, 2)
+        n1 = {c.idx: c.resid for c in P1.crosses if c.idx is not None and c.resid is not None and c.use}
+        n2 = {c.idx: c.resid for c in P2.crosses if c.idx is not None and c.resid is not None and c.use}
+        common = set(n1) & set(n2)
+        dN = float(np.sqrt(np.mean([np.sum((n1[k] - n2[k]) ** 2) for k in common]))) if common else 0.0
+        return float(max(dA, dD, dN))
+
+    def _report(self, label, q, bad, ids):
+        lvl = "info" if q["ok"] else "warn"
+        msg = (f"{label}: held-out crosses {q.get('holdout_rms_um', np.nan):.3f} um, pairs {q['pairs_ok']}/{q['pairs']} "
+               f"chi2 {q['chi2_pairs']:.2f}, crosses {q['crosses_used']} (+{q['crosses_held']} held out) "
+               f"chi2 {q['chi2_crosses']:.2f}, stage scale {np.round(q['stage_scale'], 4).tolist()}")
+        if q["fails"]:
+            msg += " | " + "; ".join(q["fails"])
+        if bad:
+            msg += f" | {len(bad)} frames to take again"
+        self.emit(lvl, "quality", msg, quality=q)
+
+
+def _js(o):
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    if isinstance(o, (np.floating, np.integer)):
+        return o.item()
+    return str(o)

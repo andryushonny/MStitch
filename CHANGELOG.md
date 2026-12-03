@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.0.0
+Rebuilt from scratch.
+- Pure Python on CuPy (NVIDIA card, batched) with a NumPy fallback; the C++/CUDA core, quick/quality modes and
+  the neural matching are gone. One mode: `scan`.
+- Registration: filtered phase correlation (partial whitening 0.8, band-pass 0.01-0.10, Tukey window, search only
+  around the stage's prediction), then ECC (zero-mean normalised correlation, brightness-invariant), sub-pixel by
+  the Fourier shift theorem, covariance per pair, 3 sub-patch correspondences per pair.
+- Calibration gate per objective: orientation, distortion (polynomial degree 5), dark, flat + vignetting, scale
+  by crosses, exposure, focus, focus plane, lattice; the scan is refused when any is missing or stale.
+  Calibrations of 10x/20x/100x from the experiments are included.
+- Crosses: both-arm detection, sub-pixel centre from the arms as lines, lattice naming, held-out validation.
+- Global least squares: linear zero approximation, then nonlinear with frames, scale A, distortion, stage
+  scale/rotation, shift; robust loss, limited outliers; uncertainty of every frame.
+- Strict quality limits, reshoot passes (same snake shifted in X), stability passes (shifted grid, opposite
+  corner); a failed stitch is never offered as the result.
+- Summary window: Confirm / Decline with parameters remembered for the next scan.
+- Temporary frames within a 5 GB budget, deleted after the map is made.
+
+
 ## 0.9.1
 - A scan with crosses given but none of them pinned (the drawing's bundle placed the frames instead) ended in "TypeError: unsupported format string passed to NoneType" after the map was made: the summary line printed a statistic it had no value for. Printed as 0 now.
 
