@@ -96,7 +96,7 @@ class FrameStore:
 # ----------------------------------------------------------------------------- the scan
 class Scanner:
     def __init__(self, m, objective, region, lattice: str, out, params: Params | None = None, on_event=None,
-                 interactive: bool = True, cal: Calibration | None = None, colour: bool = True):
+                 interactive: bool = True, cal: Calibration | None = None, colour: bool = True, ambient: str | None = None):
         self.m = m
         self.obj = objective_key(objective)
         self.region = tuple(map(float, region))
@@ -104,7 +104,7 @@ class Scanner:
         self.L = LATTICES.get(lattice) if lattice else None
         self.out = Path(out)
         self.p = params or Params.load(self.obj)
-        self.cal = cal or Calibration(self.obj)
+        self.cal = cal or Calibration(self.obj, ambient)
         self.on_event = on_event or (lambda e: print(json.dumps(e, ensure_ascii=False), flush=True))
         self.interactive = interactive
         self.colour = colour

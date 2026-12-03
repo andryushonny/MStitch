@@ -28,18 +28,18 @@ def run_sim(out="sim_scan", interactive=False, region=(0, 0, 600, 450), lattice=
     d.mkdir(parents=True, exist_ok=True)
     if not (d / "calib.json").exists():
         (d / "calib.json").write_text(json.dumps({"objective": obj, "frame_size": [m.W, m.H], "items": {}}))
-    have = json.loads((d / "calib.json").read_text())["items"]
+    have = {k.split("@")[0] for k in json.loads((d / "calib.json").read_text())["items"]}
     log = lambda s: print("  " + s, flush=True)
     t = time.time()
     m.goto(x=300, y=220, z=5.0)
-    steps = [("exposure", lambda: C.exposure(m, obj, log=log)),
-             ("dark", lambda: C.dark(m, obj, lambda q: True, n=8, log=log)),
-             ("flat", lambda: C.flat(m, obj, n=24, log=log)),
-             ("orientation", lambda: C.orientation(m, obj, log=log)),
-             ("distortion", lambda: C.distortion(m, obj, n=5, step_frac=0.2, n_avg=2, boot=6, log=log)),
-             ("scale", lambda: C.scale(m, obj, lattice, n=3, log=log)),
-             ("focus", lambda: C.focus(m, obj, log=log)),
-             ("focus_plane", lambda: C.focus_plane(m, obj, region, log=log))]
+    steps = [("exposure", lambda: C.exposure(m, obj, ambient='dark', log=log)),
+             ("dark", lambda: C.dark(m, obj, lambda q: True, n=8, ambient='dark', log=log)),
+             ("flat", lambda: C.flat(m, obj, n=24, ambient='dark', log=log)),
+             ("orientation", lambda: C.orientation(m, obj, ambient='dark', log=log)),
+             ("distortion", lambda: C.distortion(m, obj, n=5, step_frac=0.2, n_avg=2, boot=6, ambient='dark', log=log)),
+             ("scale", lambda: C.scale(m, obj, lattice, n=3, ambient='dark', log=log)),
+             ("focus", lambda: C.focus(m, obj, ambient='dark', log=log)),
+             ("focus_plane", lambda: C.focus_plane(m, obj, region, ambient='dark', log=log))]
     for name, fn in steps:
         if name in have and name not in ("focus", "focus_plane", "exposure"):
             print(f"calibrate {name}: kept from before", flush=True)
@@ -47,7 +47,7 @@ def run_sim(out="sim_scan", interactive=False, region=(0, 0, 600, 450), lattice=
         print(f"calibrate {name}", flush=True)
         fn()
     print(f"calibrations: {time.time() - t:.0f} s", flush=True)
-    cal = Calibration(obj)
+    cal = Calibration(obj, 'dark')
     # truth of the calibrations
     A_true = m.A_full / 2
     A = cal.A_half

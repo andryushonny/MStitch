@@ -1,10 +1,10 @@
 """Command line (also what mc-gui runs).
 
   python -m mstitch info
-  python -m mstitch status   --objective 10x [--lattice el56] [--region x0 y0 x1 y1] [--json]
-  python -m mstitch calibrate ITEM --objective 10x [--lattice el56] [--region x0 y0 x1 y1]
+  python -m mstitch status   --objective 10x --ambient dark|white|yellow [--lattice el56] [--region x0 y0 x1 y1] [--json]
+  python -m mstitch calibrate ITEM --objective 10x --ambient dark|white|yellow [--lattice el56] [--region x0 y0 x1 y1]
         ITEM: exposure dark flat vignetting orientation distortion scale focus focus-plane
-  python -m mstitch scan     --objective 10x --lattice el56 --region x0 y0 x1 y1 --out DIR [--no-summary]
+  python -m mstitch scan     --objective 10x --ambient dark|white|yellow --lattice el56 --region x0 y0 x1 y1 --out DIR [--no-summary]
   python -m mstitch simulate --out DIR          # the whole pipeline on the simulated microscope
 
 Events are printed as JSON lines ({"event": ..., "level": info|warn|error, "msg": ...}); exit code 0 = done,
@@ -48,6 +48,7 @@ def main(argv=None):
     ap.add_argument("item", nargs="?")
     ap.add_argument("--objective", default="10x")
     ap.add_argument("--lattice", choices=["el56", "opt30"])
+    ap.add_argument("--ambient", choices=["dark", "white", "yellow"], help="the room light now (dark, flat, exposure are kept per ambient)")
     ap.add_argument("--region", nargs=4, type=float)
     ap.add_argument("--out")
     ap.add_argument("--host")
@@ -69,7 +70,7 @@ def main(argv=None):
 
     from .calib import Calibration, NotReady
     if a.cmd == "status":
-        cal = Calibration(a.objective)
+        cal = Calibration(a.objective, a.ambient)
         kw = dict(region=tuple(a.region) if a.region else None, lattice=a.lattice)
         if a.exposure_ms is not None:
             kw.update(exposure_ms=a.exposure_ms, light_level=a.light)
@@ -92,15 +93,18 @@ def main(argv=None):
         from . import calibrate as C
         log = lambda s: _emit(dict(event="calibrate", level="info", msg=s))
         it = (a.item or "").replace("-", "_")
+        amb = a.ambient
         try:
+            if amb is None:
+                raise ValueError("say the room light: --ambient dark | white | yellow")
             if it == "dark":
-                r = C.dark(m, a.objective, _ask, log=log)
+                r = C.dark(m, a.objective, _ask, ambient=amb, log=log)
             elif it == "scale":
-                r = C.scale(m, a.objective, a.lattice or "el56", log=log)
+                r = C.scale(m, a.objective, a.lattice or "el56", ambient=amb, log=log)
             elif it == "focus_plane":
-                r = C.focus_plane(m, a.objective, tuple(a.region), log=log)
+                r = C.focus_plane(m, a.objective, tuple(a.region), ambient=amb, log=log)
             elif it in ("exposure", "flat", "vignetting", "orientation", "distortion", "focus"):
-                r = getattr(C, it)(m, a.objective, log=log)
+                r = getattr(C, it)(m, a.objective, ambient=amb, log=log)
             else:
                 ap.error(f"unknown item {a.item}")
         except Exception as e:                       # noqa: BLE001
@@ -111,9 +115,9 @@ def main(argv=None):
 
     if a.cmd == "scan":
         from .scan import ScanFailed, Scanner
-        if not (a.lattice and a.region and a.out):
-            ap.error("scan needs --lattice, --region and --out")
-        sc = Scanner(m, a.objective, a.region, a.lattice, a.out, on_event=_emit, interactive=not a.no_summary)
+        if not (a.lattice and a.region and a.out and a.ambient):
+            ap.error("scan needs --lattice, --ambient, --region and --out")
+        sc = Scanner(m, a.objective, a.region, a.lattice, a.out, on_event=_emit, interactive=not a.no_summary, ambient=a.ambient)
         try:
             res = sc.run()
         except NotReady as e:

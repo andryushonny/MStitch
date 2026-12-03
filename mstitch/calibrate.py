@@ -51,9 +51,9 @@ def _say(log, msg):
 
 
 # ----------------------------------------------------------------------------- exposure, dark, flat
-def exposure(m, objective, target=0.80, log=None) -> dict:
+def exposure(m, objective, target=0.80, ambient=None, log=None) -> dict:
     """percentile regulator: the 99.9th percentile of the brightest Bayer channel to `target` of full scale"""
-    cal = Calibration(objective)
+    cal = Calibration(objective, ambient)
     m.camera.auto_exposure(False)
     for it in range(10):
         s = saturation(m.snap().raw())
@@ -70,18 +70,19 @@ def exposure(m, objective, target=0.80, log=None) -> dict:
     cal.set("exposure", dict(exposure_ms=e, p999_frac=s["p999_frac"], saturated=s["saturated"], ok=s["ok"],
                              light_level=int(m.light.level)), _who(m))
     for name in ("dark", "flat"):
-        d = cal.items.get(name, {})
+        d = cal.item(name) or {}
         if d and abs(d.get("exposure_ms", 0) - e) > 0.01 * e:
             _say(log, f"exposure is now {e:.2f} ms: {name} was made at {d.get('exposure_ms'):.2f} ms -- redo it")
     _say(log, f"exposure {e:.2f} ms, p99.9 = {100*s['p999_frac']:.0f} % of full scale, saturated {s['saturated']:.1e}")
-    return cal.items["exposure"]
+    return cal.item("exposure")
 
 
-def dark(m, objective, ask, n=32, log=None) -> dict:
-    cal = Calibration(objective)
+def dark(m, objective, ask, n=32, ambient=None, log=None) -> dict:
+    cal = Calibration(objective, ambient)
     lit = float(m.snap().raw().mean())
     level = int(m.light.level)
-    if not ask("Dark frames: switch the room light off, cover the eyepiece; the lamp will be switched off. Ready?"):
+    if not ask(f"Dark frames for the '{ambient}' room light: keep the room as it is in this session, cover the eyepiece; "
+               "the lamp will be switched off. Ready?"):
         raise RuntimeError("dark frames cancelled")
     m.light.level = 0
     time.sleep(1.0)
@@ -92,13 +93,13 @@ def dark(m, objective, ask, n=32, log=None) -> dict:
     cal.save_dark(d, exposure_ms=float(m.camera.exposure_ms), light_level=0, mean=float(d.mean()), n=n,
                   confirmed_by=_who(m))
     _say(log, f"dark: mean {d.mean():.2f}, {n} frames at {m.camera.exposure_ms:.2f} ms")
-    return cal.items["dark"]
+    return cal.item("dark")
 
 
-def flat(m, objective, n=64, span_um=300.0, sigma=10.0, seed=0, log=None) -> dict:
+def flat(m, objective, n=64, span_um=300.0, sigma=10.0, seed=0, ambient=None, log=None) -> dict:
     """median of n frames at random places (the scene averages out), smoothed per Bayer channel (a noisy flat
     would print its own pattern into every frame), checked by halves; then the vignetting left is measured"""
-    cal = Calibration(objective)
+    cal = Calibration(objective, ambient)
     x0, y0, z0 = m.stage.position
     rng = np.random.default_rng(seed)
     dk = cal.dark if cal.dark is not None else 0.0
@@ -123,12 +124,12 @@ def flat(m, objective, n=64, span_um=300.0, sigma=10.0, seed=0, log=None) -> dic
     cal.save_flat(fl, exposure_ms=float(m.camera.exposure_ms), light_level=int(m.light.level), sigma=sigma, n=n,
                   split_half=split, vignetting=None, confirmed_by=_who(m))
     _say(log, f"flat: {n} frames, halves differ by {100*split:.2f} % rms")
-    return vignetting(m, objective, log=log)
+    return vignetting(m, objective, ambient=ambient, log=log)
 
 
-def vignetting(m, objective, n=16, span_um=300.0, seed=1, log=None) -> dict:
+def vignetting(m, objective, n=16, span_um=300.0, seed=1, ambient=None, log=None) -> dict:
     """large-scale brightness left after dark + flat, on the median of n frames at other places"""
-    cal = Calibration(objective)
+    cal = Calibration(objective, ambient)
     pre = Prep(cal)
     pre.und.coords = None
     x0, y0, _ = m.stage.position
@@ -139,7 +140,7 @@ def vignetting(m, objective, n=16, span_um=300.0, seed=1, log=None) -> dict:
         g.append(asnp(pre(m.snap(x=x0 + dx, y=y0 + dy).raw())))
     m.goto(x=x0, y=y0)
     v = vignetting_residual(np.median(np.array(g), 0))
-    it = cal.items["flat"]
+    it = cal.item("flat")
     it["vignetting"] = v
     cal.save()
     _say(log, f"vignetting left after the flat: {100*v:.2f} % ({'ok' if v <= 0.02 else 'too much: redo the flat'})")
@@ -171,9 +172,9 @@ def _grid_frames(m, cal, step_frac, nx, ny, n_avg, back, undistort=True):
     return G, np.array(ST)
 
 
-def orientation(m, objective, step_frac=0.15, n=3, log=None) -> dict:
+def orientation(m, objective, step_frac=0.15, n=3, ambient=None, log=None) -> dict:
     """stage -> pixel matrix M from an n x n grid (small steps: works before anything is known)"""
-    cal = Calibration(objective)
+    cal = Calibration(objective, ambient)
     p = Params.load(cal.obj)
     G, ST = _grid_frames(m, cal, step_frac, n, n, 2, 30.0, undistort=cal.distortion is not None)
     W, H = cal.frame_size
@@ -194,10 +195,10 @@ def orientation(m, objective, step_frac=0.15, n=3, log=None) -> dict:
     return cal.items["orientation"]
 
 
-def distortion(m, objective, n=7, step_frac=0.15, n_avg=4, degree=5, boot=20, log=None) -> dict:
+def distortion(m, objective, n=7, step_frac=0.15, n_avg=4, degree=5, boot=20, ambient=None, log=None) -> dict:
     """self-calibration on an n x n grid: every overlap, sub-patch correspondences, polynomial + frame offsets
     fitted together, bootstrap over pairs; refuses to save a field that is not significant"""
-    cal = Calibration(objective)
+    cal = Calibration(objective, ambient)
     if cal.M is None:
         raise RuntimeError("calibrate the orientation first")
     p = Params.load(cal.obj)
@@ -247,13 +248,13 @@ def lattice_in_frame(qs: np.ndarray, pitch_px: float, tol=0.06):
     return np.column_stack([np.median(s1, 0), np.median(s2, 0)])
 
 
-def scale(m, objective, lattice, n=3, overlap=0.3, log=None) -> dict:
+def scale(m, objective, lattice, n=3, overlap=0.3, ambient=None, log=None) -> dict:
     """drawing um -> pixel matrix A from a set of crosses: n x n frames over the lattice, stitched (pairs +
     crosses, A free), every node seen in 1-4 frames; A from all of them, its sigma from the fit"""
     from .scan import FrameStore
     from .solve import Problem, Solution, linear, nonlinear, stage_affine
 
-    cal = Calibration(objective)
+    cal = Calibration(objective, ambient)
     if cal.M is None or cal.distortion is None:
         raise RuntimeError("calibrate the orientation and the distortion first")
     L = LATTICES[lattice]
@@ -344,8 +345,8 @@ def _focus_scan(m, cal, x, y, zc, span, n, back_z=None):
     return float(zb), float(sh[k]), bool(ok), zs, sh
 
 
-def focus(m, objective, span=None, n=15, log=None) -> dict:
-    cal = Calibration(objective)
+def focus(m, objective, span=None, n=15, ambient=None, log=None) -> dict:
+    cal = Calibration(objective, ambient)
     dof = DOF_UM.get(cal.obj, 3.0)
     x, y, z = m.stage.position
     span = span or 2 * dof
@@ -358,10 +359,10 @@ def focus(m, objective, span=None, n=15, log=None) -> dict:
     return cal.items["focus"]
 
 
-def focus_plane(m, objective, region, points=None, span=None, n=11, log=None) -> dict:
+def focus_plane(m, objective, region, points=None, span=None, n=11, ambient=None, log=None) -> dict:
     """best z at the region's corners and centre (or the points given), plane fitted; every point must have a
     clear sharpness maximum"""
-    cal = Calibration(objective)
+    cal = Calibration(objective, ambient)
     dof = DOF_UM.get(cal.obj, 3.0)
     x0, y0, x1, y1 = region
     pts = points or [(x0, y0), (x1, y0), (x0, y1), (x1, y1), ((x0 + x1) / 2, (y0 + y1) / 2)]

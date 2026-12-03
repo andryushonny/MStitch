@@ -75,16 +75,18 @@
     "rms_fit": 0.8131361863897366
    }
   },
-  "dark": {
+  "dark@dark": {
    "exposure_ms": 46.09822265625,
    "light_level": 0,
    "mean": 14.890681266784668,
    "n": 32,
    "time": 1764775000.0,
    "time_str": "2026-12-03",
-   "confirmed_by": "imported: experiments 02/03 (mcontrol), 2026-12-03"
+   "confirmed_by": "imported: experiments 02/03 (mcontrol), 2026-12-03",
+   "ambient": "dark",
+   "note": "experiments were run with the room dark"
   },
-  "flat": {
+  "flat@dark": {
    "exposure_ms": 46.09822265625,
    "light_level": 3,
    "sigma": 10,
@@ -92,7 +94,8 @@
    "time": 1764775000.0,
    "time_str": "2026-12-03",
    "confirmed_by": "imported: experiments 02/03 (mcontrol), 2026-12-03",
-   "note": "vignetting after the flat not verified in the experiment: mstitch calibrate vignetting"
+   "note": "vignetting after the flat not verified in the experiment: mstitch calibrate vignetting experiments were run with the room dark",
+   "ambient": "dark"
   }
  },
  "filter": {

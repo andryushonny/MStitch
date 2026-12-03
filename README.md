@@ -20,25 +20,26 @@ Per objective (4x, 10x, 20x, 100x), every item must be green, else the scan is r
 
 | item | made by | valid |
 |---|---|---|
+| ambient | asked by mc-operator at every opening of a project: room dark / white light / yellow light (clean zone) | per session |
 | lattice | chosen in mc-operator: e-beam `el56` (90 um) or optical `opt30` (200 um) | per sample |
 | orientation | `mstitch calibrate orientation` (stage -> pixel matrix) | per objective |
 | distortion | `mstitch calibrate distortion` (5x5 grid, polynomial degree 5, must be significant) | per objective |
-| dark | `mstitch calibrate dark` (lamp off, confirmed by the operator) | per exposure |
-| flat + vignetting | `mstitch calibrate flat` (vignetting left after it < 2 %) | per exposure and lamp level |
+| dark | `mstitch calibrate dark` (lamp off, confirmed by the operator) | per room light and exposure |
+| flat + vignetting | `mstitch calibrate flat` (vignetting left after it < 2 %) | per room light, exposure and lamp level |
 | scale | `mstitch calibrate scale --lattice el56` (3x3 frames over the crosses) | per objective |
-| exposure | `mstitch calibrate exposure` (no saturated pixel) | 2 h |
+| exposure | `mstitch calibrate exposure` (no saturated pixel) | per room light, 2 h |
 | focus | `mstitch calibrate focus` (z at a sharpness maximum) | 30 min |
 | focus plane | `mstitch calibrate focus-plane --region x0 y0 x1 y1` (corners + centre) | 2 h, must cover the region |
 
 ```
-python -m mstitch status --objective 10x --lattice el56 --region 0 0 800 600
+python -m mstitch status --objective 10x --ambient dark --lattice el56 --region 0 0 800 600
 ```
-The calibrations measured in the experiments (orientation, distortion, dark, flat of 10x, 20x, 100x) come with
-the package; scale, vignetting and the session items have to be made.
+The calibrations measured in the experiments (orientation, distortion; dark and flat for a dark room) of 10x,
+20x, 100x come with the package; scale, vignetting and the session items have to be made.
 
 ## A scan
 ```
-python -m mstitch scan --objective 10x --lattice el56 --region 0 0 800 600 --out scans/chip7
+python -m mstitch scan --objective 10x --ambient dark --lattice el56 --region 0 0 800 600 --out scans/chip7
 ```
 1. gate; temporary space estimated (budget 5 GB, frames deleted at the end);
 2. snake, every frame approached from the same side, z from the focus plane; frames corrected on the GPU while

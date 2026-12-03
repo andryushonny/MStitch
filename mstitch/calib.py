@@ -1,6 +1,13 @@
 """Calibrations per objective, and the gate that refuses a scan when any of them is missing or stale.
 
-Kept in <data_dir>/calib/<obj>/: calib.json (all numbers, when and how each item was made), dark.npz, flat.npz.
+Kept in <data_dir>/calib/<obj>/: calib.json (all numbers, when and how each item was made), dark@<ambient>.npz,
+flat@<ambient>.npz.
+
+The room's light ("ambient": dark, white, yellow -- asked by mc-operator at every opening of a project) changes
+what reaches the sensor besides the lamp: stray light adds to the dark frame, the colour of the room light changes
+the flat per Bayer channel and the right exposure. So dark, flat (with its vignetting check) and exposure are kept
+per ambient, and a session uses only those of its own ambient; the geometry (orientation, distortion, scale) and
+the focus do not depend on it.
 On first use an objective gets the calibrations measured in the experiments (10x, 20x, 100x; mstitch/defaults);
 the scale by crosses is not among them (experiment04 was not run yet) -- it must be calibrated before a scan.
 
@@ -30,6 +37,8 @@ from .optics import Distortion
 
 DEFAULTS = Path(__file__).parent / "defaults"
 SESSION_ITEMS = {"exposure": 2 * 3600, "focus": 30 * 60, "focus_plane": 2 * 3600}
+AMBIENTS = {"dark": "room dark", "white": "white room light", "yellow": "yellow room light (clean zone)"}
+PER_AMBIENT = ("dark", "flat", "exposure")
 DOF_UM = {"4x": 30.0, "10x": 8.0, "20x": 3.0, "50x": 1.5, "100x": 0.8}       # depth of field (approx.)
 
 
@@ -45,8 +54,11 @@ class Check:
 
 
 class Calibration:
-    def __init__(self, objective):
+    def __init__(self, objective, ambient: str | None = None):
         self.obj = objective_key(objective)
+        if ambient is not None and ambient not in AMBIENTS:
+            raise ValueError(f"ambient must be one of {list(AMBIENTS)}")
+        self.ambient = ambient
         self.dir = data_dir() / "calib" / self.obj
         if not (self.dir / "calib.json").exists() and (DEFAULTS / self.obj).exists():
             shutil.copytree(DEFAULTS / self.obj, self.dir, dirs_exist_ok=True)
@@ -60,9 +72,25 @@ class Calibration:
     def items(self) -> dict:
         return self.js["items"]
 
+    def key(self, item: str) -> str:
+        """dark, flat, exposure are kept per ambient: 'flat@white'"""
+        if item in PER_AMBIENT:
+            if self.ambient is None:
+                raise ValueError(f"{item} depends on the room light: give the ambient (dark / white / yellow)")
+            return f"{item}@{self.ambient}"
+        return item
+
+    def item(self, name: str) -> dict | None:
+        try:
+            return self.items.get(self.key(name))
+        except ValueError:
+            return None
+
     def set(self, item: str, value: dict, confirmed_by: str):
         value = dict(value, time=time.time(), time_str=time.strftime("%Y-%m-%d %H:%M"), confirmed_by=confirmed_by)
-        self.items[item] = value
+        if item in PER_AMBIENT:
+            value["ambient"] = self.ambient
+        self.items[self.key(item)] = value
         self.save()
 
     def save(self):
@@ -93,26 +121,30 @@ class Calibration:
 
     @property
     def dark(self):
-        if self._dark is None and "dark" in self.items and (self.dir / "dark.npz").exists():
-            z = np.load(self.dir / "dark.npz")
+        f = self.dir / f"dark@{self.ambient}.npz"
+        if self._dark is None and self.item("dark") and f.exists():
+            z = np.load(f)
             self._dark = z["dark"].astype(np.float32) / float(z["scale"])
         return self._dark
 
     @property
     def flat(self):
-        if self._flat is None and "flat" in self.items and (self.dir / "flat.npz").exists():
-            z = np.load(self.dir / "flat.npz")
+        f = self.dir / f"flat@{self.ambient}.npz"
+        if self._flat is None and self.item("flat") and f.exists():
+            z = np.load(f)
             self._flat = expand_flat(z["small"], tuple(z["shape"]))
         return self._flat
 
     def save_dark(self, dark: np.ndarray, **meta):
         scale = 16.0
-        np.savez_compressed(self.dir / "dark.npz", dark=np.clip(np.round(dark * scale), 0, 65535).astype(np.uint16), scale=scale)
+        self.key("dark")
+        np.savez_compressed(self.dir / f"dark@{self.ambient}.npz", dark=np.clip(np.round(dark * scale), 0, 65535).astype(np.uint16), scale=scale)
         self._dark = None
         self.set("dark", meta, meta.pop("confirmed_by", "mstitch"))
 
     def save_flat(self, flat: np.ndarray, **meta):
-        np.savez_compressed(self.dir / "flat.npz", small=shrink_flat(flat), shape=np.array(flat.shape))
+        self.key("flat")
+        np.savez_compressed(self.dir / f"flat@{self.ambient}.npz", small=shrink_flat(flat), shape=np.array(flat.shape))
         self._flat = None
         self.set("flat", meta, meta.pop("confirmed_by", "mstitch"))
 
@@ -122,9 +154,8 @@ class Calibration:
         it = self.items
         out = []
 
-        def age(name):
-            return now - it[name].get("time", 0)
-
+        out.append(Check("ambient", self.ambient in AMBIENTS,
+                         AMBIENTS.get(self.ambient, "say what the room light is now: dark, white or yellow")))
         out.append(Check("lattice", lattice in ("el56", "opt30"),
                          f"{lattice}" if lattice else "choose the substrate's lattice: e-beam (el56) or optical (opt30)"))
         out.append(Check("orientation", "orientation" in it, _src(it.get("orientation")) or "missing: mstitch calibrate orientation"))
@@ -138,10 +169,10 @@ class Calibration:
         else:
             out.append(Check("distortion", False, "missing: mstitch calibrate distortion"))
         for name in ("dark", "flat"):
-            if name not in it:
-                out.append(Check(name, False, f"missing: mstitch calibrate {name}"))
+            d = self.item(name)
+            if not d:
+                out.append(Check(name, False, f"missing for '{self.ambient}' room light: mstitch calibrate {name}"))
                 continue
-            d = it[name]
             ok, why = True, []
             if exposure_ms is not None and abs(d.get("exposure_ms", -1) - exposure_ms) > 0.01 * exposure_ms:
                 ok = False; why.append(f"made at {d.get('exposure_ms', 0):.2f} ms, camera at {exposure_ms:.2f} ms")
@@ -162,13 +193,14 @@ class Calibration:
         else:
             out.append(Check("scale", False, "missing: mstitch calibrate scale (a few frames over the crosses)"))
         for name, ttl in SESSION_ITEMS.items():
-            if name not in it:
+            d = self.item(name)
+            if not d:
                 out.append(Check(name, False, f"missing: mstitch calibrate {name.replace('_', '-')}"))
                 continue
-            d = it[name]
-            ok, why = age(name) < ttl, []
+            a_ = now - d.get("time", 0)
+            ok, why = a_ < ttl, []
             if not ok:
-                why.append(f"{age(name)/60:.0f} min old (limit {ttl/60:.0f})")
+                why.append(f"{a_/60:.0f} min old (limit {ttl/60:.0f})")
             if name == "exposure" and exposure_ms is not None and abs(d.get("exposure_ms", -1) - exposure_ms) > 0.01 * exposure_ms:
                 ok = False; why.append("checked at another exposure")
             if name == "exposure" and not d.get("ok", False):
