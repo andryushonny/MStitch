@@ -280,6 +280,10 @@ def scale(m, objective, lattice, n=3, overlap=0.3, ambient=None, log=None) -> di
     p = Params.load(cal.obj)
     W, H = cal.frame_size
     fu = field_um(cal.M, W, H)
+    # enough frames to span two pitches each way (>= 3 x 3 nodes): an optical lattice at 20x needs more than 3
+    n = max(n, int(np.ceil((2.2 * L["pitch"] / min(fu) - 1) / (1 - overlap))) + 1)
+    _say(log, f"scale: {n} x {n} frames over {fu[0] * (1 + (n - 1) * (1 - overlap)):.0f} x "
+              f"{fu[1] * (1 + (n - 1) * (1 - overlap)):.0f} um round here")
     x0, y0, _ = m.stage.position
     region = (x0 - fu[0] * (n - 1) * (1 - overlap) / 2 - fu[0] / 2, y0 - fu[1] * (n - 1) * (1 - overlap) / 2 - fu[1] / 2,
               x0 + fu[0] * (n - 1) * (1 - overlap) / 2 + fu[0] / 2, y0 + fu[1] * (n - 1) * (1 - overlap) / 2 + fu[1] / 2)
@@ -305,9 +309,16 @@ def scale(m, objective, lattice, n=3, overlap=0.3, ambient=None, log=None) -> di
         v = lattice_in_frame(qs, L["pitch"] * s_guess, tol=0.08)
         if v is not None:
             vecs.append(v / L["pitch"])
-    if not vecs:
-        raise RuntimeError("no lattice of crosses found in the frames: move over the crosses (and check the lattice choice)")
-    A0 = np.median(np.array(vecs), 0)                       # columns: drawing x, y -> half px
+    if vecs:
+        A0 = np.median(np.array(vecs), 0)                   # columns: drawing x, y -> half px
+    elif len(cands) >= 4:
+        # too few crosses in any one frame to see the lattice there (a 200 um lattice in a 280 um field): the
+        # stage's matrix as the first guess (a percent or two off), the crosses across frames then fix it
+        A0 = Mh.copy()
+        _say(log, f"scale: the lattice is not seen within one frame; starting from the stage's matrix ({len(cands)} crosses)")
+    else:
+        raise RuntimeError(f"no crosses found in the frames ({len(cands)}): move over the crosses and check the lattice "
+                           f"choice ({lattice}: pitch {L['pitch']:.0f} um)")
     B0 = np.linalg.inv(A0)
     pairs = find_pairs(ST @ Mh.T, W // 2, H // 2, p.min_overlap)
     R = int(np.ceil(np.abs(Mh).max() * 5 + p.search_margin_px))

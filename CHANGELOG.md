@@ -1,6 +1,9 @@
 # Changelog
 
 
+## 2.1.9
+- Scale calibration with a wide lattice (optical 200 um at 20x and up): enough frames to span two pitches each way, and when no single frame holds the lattice, the stage's matrix is the first guess and the crosses across frames fix it.
+
 ## 2.1.8
 - The orientation's scale is checked against the objective's nominal (0.463 px/um per 1x: 4.63 at 10x, 9.3 at 20x, 46 at 100x; 0.7..1.4 of it): beyond it the gate says so, and scale and distortion calibrations refuse before the stage moves (a matrix of another objective sent the stage far off).
 

@@ -16,5 +16,5 @@ from .config import Params
 from .crosses import LATTICES
 from .scan import Scanner, ScanFailed
 
-__version__ = "2.1.8"
+__version__ = "2.1.9"
 __all__ = ["Calibration", "NotReady", "Params", "Scanner", "ScanFailed", "LATTICES", "calibrate", "info", "backend"]

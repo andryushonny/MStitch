@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mstitch"
-version = "2.1.8"
+version = "2.1.9"
 description = "Calibrated, cross-anchored stitching of MControl microscope scans (phase correlation + global least squares, CUDA via CuPy)"
 readme = "README.md"
 license = { text = "MIT" }
