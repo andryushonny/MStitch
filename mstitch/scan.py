@@ -126,7 +126,7 @@ class Scanner:
         self.cal = cal or Calibration(self.obj, ambient)
         self.focus_points = [tuple(map(float, p)) for p in (focus_points or [])]   # (x, y, z) set by the operator for this objective
         # what the calibrations measured, unless the user set it in the summary window
-        ov = Params.overrides(self.obj) if params is None else {}
+        ov = Params.overrides(self.obj)
         f, st = self.cal.items.get("filter"), self.cal.items.get("stage")
         if f:
             for k in ("k_lo", "k_hi", "alpha"):

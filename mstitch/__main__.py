@@ -61,6 +61,8 @@ def main(argv=None):
     ap.add_argument("--role", default="assistant", choices=["assistant", "operator"])
     ap.add_argument("--sim", action="store_true", help="the simulated microscope")
     ap.add_argument("--no-summary", action="store_true")
+    ap.add_argument("--blend", choices=["on", "off"], help="soft seams and brightness matching of the map (default on)")
+    ap.add_argument("--crop", choices=["on", "off"], help="cut the map to one rectangle (default on)")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--focus-points", nargs="*", type=float, default=[], help="x y z triples (um): the operator's focus points of this objective")
     ap.add_argument("--ask", choices=["dialog", "stdin"], default="dialog", help="how the operator is asked")
@@ -136,7 +138,13 @@ def main(argv=None):
         from .scan import ScanFailed, Scanner
         if not (a.lattice and a.region and a.out and a.ambient):
             ap.error("scan needs --lattice, --ambient, --region and --out")
-        sc = Scanner(m, a.objective, a.region, a.lattice, a.out, on_event=_emit, interactive=not a.no_summary, ambient=a.ambient,
+        from .config import Params
+        prm = Params.load(a.objective.lower() if a.objective.lower().endswith("x") else f"{a.objective}x")
+        if a.blend:
+            prm.blend = a.blend == "on"
+        if a.crop:
+            prm.crop = a.crop == "on"
+        sc = Scanner(m, a.objective, a.region, a.lattice, a.out, params=prm, on_event=_emit, interactive=not a.no_summary, ambient=a.ambient,
                      focus_points=[a.focus_points[i:i + 3] for i in range(0, len(a.focus_points) - 2, 3)])
         try:
             res = sc.run()

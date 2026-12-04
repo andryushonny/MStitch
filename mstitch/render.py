@@ -28,6 +28,61 @@ def _footprint(X, B, W, H):
     return X[:, None, :] + corners @ B.T
 
 
+def frame_gains(sc, P, ids, drawn) -> dict:
+    """one brightness factor per frame so that overlaps agree (log g_a + log m_a = log g_b + log m_b, mean of
+    log g = 0): removes the exposure / lamp / leftover vignetting steps between frames.  Only brightness: no
+    pixel moves, so the geometry (and the lithography) is untouched."""
+    from .register import _crops
+    rows, rhs = [], []
+    loc = {n: i for i, n in enumerate([n for n in range(len(ids)) if ids[n] in drawn])}
+    for pr in P.pairs:
+        if not pr.ok or pr.a not in loc or pr.b not in loc:
+            continue
+        ga, gb = sc.store.grey(ids[pr.a]), sc.store.grey(ids[pr.b])
+        si = np.round(pr.s)
+        h = min(ga.shape[0] - abs(int(si[1])), ga.shape[0]) - 8
+        w = min(ga.shape[1] - abs(int(si[0])), ga.shape[1]) - 8
+        if h < 32 or w < 32:
+            continue
+        a, b, _ = _crops(ga, gb, si, (h, w))
+        ma, mb = float(np.median(a)), float(np.median(b))
+        if ma <= 1 or mb <= 1:
+            continue
+        r = np.zeros(len(loc)); r[loc[pr.a]] = 1; r[loc[pr.b]] = -1
+        rows.append(r); rhs.append(np.log(mb) - np.log(ma))
+    if not rows:
+        return {}
+    rows.append(np.ones(len(loc)) * 10); rhs.append(0.0)
+    lg = np.linalg.lstsq(np.array(rows), np.array(rhs), rcond=None)[0]
+    inv = {i: n for n, i in loc.items()}
+    return {inv[i]: float(np.exp(v)) for i, v in enumerate(lg)}
+
+
+def inner_rectangle(fp4, A, c, W, H, lo, um_px, size, step=8):
+    """the largest axis-aligned rectangle of the map covered by frames everywhere: the edge (row or column) with
+    the least coverage is cut until every edge is fully covered.  Returns (x0, y0, x1, y1) in map px."""
+    ny, nx = size[1] // step + 1, size[0] // step + 1
+    yy, xx = np.mgrid[0:ny, 0:nx] * step
+    wx, wy = lo[0] + um_px * xx, lo[1] + um_px * yy
+    cov = np.zeros((ny, nx), bool)
+    for Xn in fp4:
+        qx = A[0, 0] * (wx - Xn[0]) + A[0, 1] * (wy - Xn[1]) + c[0]
+        qy = A[1, 0] * (wx - Xn[0]) + A[1, 1] * (wy - Xn[1]) + c[1]
+        cov |= (qx >= 0) & (qx <= W - 1) & (qy >= 0) & (qy <= H - 1)
+    y0, y1, x0, x1 = 0, ny, 0, nx
+    while y1 - y0 > 2 and x1 - x0 > 2:
+        edges = {"top": cov[y0, x0:x1].mean(), "bottom": cov[y1 - 1, x0:x1].mean(),
+                 "left": cov[y0:y1, x0].mean(), "right": cov[y0:y1, x1 - 1].mean()}
+        e = min(edges, key=edges.get)
+        if edges[e] >= 1.0:
+            break
+        if e == "top": y0 += 1
+        elif e == "bottom": y1 -= 1
+        elif e == "left": x0 += 1
+        else: x1 -= 1
+    return x0 * step, y0 * step, (x1 - 1) * step, (y1 - 1) * step
+
+
 def render_all(sc, P, sol, q, ids, tile=2048, preview_max=3000, draw=None, k=1) -> dict:
     """draw: the frames (global ids) the map is made of (default all); k: map pixel = k half-size pixels (big
     scans: colour thumbnails shrunk k times, the map within its size budget)"""
@@ -45,11 +100,23 @@ def render_all(sc, P, sol, q, ids, tile=2048, preview_max=3000, draw=None, k=1) 
     lo, hi = fp.min(0), fp.max(0)
     size = np.ceil((hi - lo) / um_px).astype(int) + 1
     origin = lo
+    p = sc.p
+    if getattr(p, "crop", True):
+        # the map as one rectangle: the stepped edges (frames sticking out) cut off
+        A_ = np.linalg.inv(B) * 1.0
+        x0r, y0r, x1r, y1r = inner_rectangle(sol.X[[n for n in range(len(ids)) if ids[n] in drawn]], A_, c, W, H,
+                                             lo, um_px, size)
+        origin = lo + um_px * np.array([x0r, y0r])
+        size = np.array([x1r - x0r + 1, y1r - y0r + 1])
     colour = sc.colour
     # grey scaling from a sample of frames
     dl = [i for i in ids if i in drawn]
     smp = np.concatenate([sc.store.grey(i)[::8, ::8].ravel() for i in dl[:: max(1, len(dl) // 20)]])
     g_lo, g_hi = np.percentile(smp, [0.5, 99.5])
+
+    blend = getattr(sc.p, "blend", True)
+    gains = frame_gains(sc, P, ids, drawn) if blend else {}
+    band_px = 40.0                                     # width of the soft seam, map px
 
     def frame_img(fid):
         """image and its pixel size in half px"""
@@ -82,22 +149,49 @@ def render_all(sc, P, sol, q, ids, tile=2048, preview_max=3000, draw=None, k=1) 
             best = xp.full((h, w), 1e30, xp.float32)
             own = xp.full((h, w), -1, xp.int32)
             img = xp.zeros((h, w, 3), xp.float32)
+            geo = []
             for n in ff:
                 qx = A[0, 0] * (wx - X[n, 0]) + A[0, 1] * (wy - X[n, 1]) + c[0]
                 qy = A[1, 0] * (wx - X[n, 0]) + A[1, 1] * (wy - X[n, 1]) + c[1]
                 inside = (qx >= 0) & (qx <= W - 1) & (qy >= 0) & (qy <= H - 1)
-                d = (wx - X[n, 0]) ** 2 + (wy - X[n, 1]) ** 2
+                d = xp.sqrt((wx - X[n, 0]) ** 2 + (wy - X[n, 1]) ** 2) / um_px      # map px from the frame's centre
                 sel = inside & (d < best)
-                if not bool(sel.any()):
+                if not bool(inside.any()):
                     continue
                 best = xp.where(sel, d, best)
                 own = xp.where(sel, n, own)
-                fimg, kk = frame_img(ids[n])
-                fi = asxp(fimg)
-                ty_, tx_ = (qy - (kk - 1) / 2) / kk, (qx - (kk - 1) / 2) / kk     # into the (shrunk) image
-                for ch in range(3):
-                    v = ndi.map_coordinates(fi[..., ch], xp.stack([ty_, tx_]), order=1, mode="nearest")
-                    img[..., ch] = xp.where(sel, v, img[..., ch])
+                geo.append((n, qx, qy, inside, d))
+            if blend:
+                # soft seams: every frame that covers a pixel weighs exp(-(d - d_nearest) / band), times a taper to 0
+                # at its own border (no step where a frame ends); every frame placed by the same solve, so the
+                # mixed pixels are the same point of the sample (< 0.2 px apart): nothing doubles, nothing moves
+                num = xp.zeros((h, w, 3), xp.float32)
+                den = xp.zeros((h, w), xp.float32)
+                for (n, qx, qy, inside, d) in geo:
+                    edge = xp.minimum(xp.minimum(qx, W - 1 - qx), xp.minimum(qy, H - 1 - qy)) / k
+                    wgt = xp.exp(-(d - best) / (band_px / 3)) * xp.clip(edge / band_px, 0, 1) * inside
+                    wgt = xp.where(d - best > band_px, 0, wgt)
+                    if not bool((wgt > 0).any()):
+                        continue
+                    fimg, kk = frame_img(ids[n])
+                    fi = asxp(fimg) * gains.get(n, 1.0)
+                    ty_, tx_ = (qy - (kk - 1) / 2) / kk, (qx - (kk - 1) / 2) / kk
+                    for ch in range(3):
+                        num[..., ch] += wgt * ndi.map_coordinates(fi[..., ch], xp.stack([ty_, tx_]), order=1, mode="nearest")
+                    den += wgt
+                img = xp.where(den[..., None] > 0, num / xp.maximum(den, 1e-12)[..., None], 0)
+                own = xp.where(den > 0, own, -1)
+            else:
+                for (n, qx, qy, inside, d) in geo:
+                    sel = own == n
+                    if not bool(sel.any()):
+                        continue
+                    fimg, kk = frame_img(ids[n])
+                    fi = asxp(fimg)
+                    ty_, tx_ = (qy - (kk - 1) / 2) / kk, (qx - (kk - 1) / 2) / kk     # into the (shrunk) image
+                    for ch in range(3):
+                        v = ndi.map_coordinates(fi[..., ch], xp.stack([ty_, tx_]), order=1, mode="nearest")
+                        img[..., ch] = xp.where(sel, v, img[..., ch])
             rgba = xp.concatenate([xp.clip(img, 0, 255), xp.where(own >= 0, 255, 0)[..., None].astype(xp.float32)], -1)
             rgba = asnp(rgba).astype(np.uint8)
             name = f"tiles/{ty}_{tx}.png"
@@ -165,6 +259,7 @@ def render_all(sc, P, sol, q, ids, tile=2048, preview_max=3000, draw=None, k=1) 
                stage_from_px=stage_from_px.tolist(),
                lattice_from_px=[[um_px, 0, float(origin[0] - sol.O[0])], [0, um_px, float(origin[1] - sol.O[1])]],
                lattice=sc.lattice, tile=tile, tiles=names, quality=q, status=status, objective=sc.obj,
+               blend=bool(blend), cropped=bool(getattr(sc.p, "crop", True)),
                mstitch="2.0.0")
     (folder / "manifest.json").write_text(json.dumps(man, indent=1, default=_js), encoding="utf-8")
     worst = sorted([pr for pr in P.pairs if pr.s is not None], key=lambda p: (p.ok, p.psr))[:8]

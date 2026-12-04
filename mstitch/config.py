@@ -68,6 +68,9 @@ class Params:
     big_scan: int = 500               # above: stitched in grey, colour map shrunk to map_budget_mb
     map_budget_mb: float = 100.0
     trial_frames: int = 100           # a big scan starts with a trial of this many frames (0: none)
+    # --- the map's look (brightness only: no pixel moves, the geometry is the same)
+    blend: bool = True              # soft seams + one brightness factor per frame
+    crop: bool = True               # cut the stepped edges: the map is one rectangle
     # --- disk
     temp_budget_gb: float = 5.0
     keep_frames: bool = False
