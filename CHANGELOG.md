@@ -1,6 +1,9 @@
 # Changelog
 
 
+## 2.1.7
+- `--param key=value` (repeatable): any Params value for this run, e.g. the quality limits target_um, max_chi2, max_pair_outliers, max_cross_outliers, stability_um, max_stage_scale_dev, max_A_change, max_passes (mc-operator's Settings pass them).
+
 ## 2.1.6
 - Distortion of a lens nearly free of it (10x): below 3 sigma but the held-out pairs fit better with it -- kept, and the gate says OK. Refused only when it does not help either (a bare spot: calibrate on crosses or flakes).
 

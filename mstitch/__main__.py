@@ -68,12 +68,22 @@ def main(argv=None):
     ap.add_argument("--focus-metric", choices=["hifrac", "sobel", "laplace"], default="hifrac", help="what sharp means for focusing")
     ap.add_argument("--hifrac-k", type=float, default=0.15, help="hifrac's cut, cycles per pixel of the half-size frame (per objective)")
     ap.add_argument("--autofocus", choices=["on", "off"], default="on", help="off: no focus measured at the scan's start; z from the focus points, else the z it starts at")
+    ap.add_argument("--param", action="append", default=[], metavar="KEY=VALUE",
+                    help="a limit or setting for this run (e.g. target_um=0.15 max_chi2=40); see Params in config.py")
     ap.add_argument("--ask", choices=["dialog", "stdin"], default="dialog", help="how the operator is asked")
     ap.add_argument("--exposure-ms", type=float, help="status: the camera's exposure (else asked from the microscope)")
     ap.add_argument("--light", type=int, help="status: the lamp level (else asked from the microscope)")
     a = ap.parse_args(argv)
     from . import prep
     prep.FOCUS.update(metric=a.focus_metric, k=a.hifrac_k)
+    from . import config
+    from dataclasses import fields
+    known = {f.name for f in fields(config.Params)}
+    for kv in a.param:
+        k, _, v = kv.partition("=")
+        if k.strip() not in known:
+            ap.error(f"--param {kv}: no such parameter")
+        config.RUN_OVERRIDES[k.strip()] = v.strip()
     global _ASK_STDIN
     _ASK_STDIN = a.ask == "stdin"
 

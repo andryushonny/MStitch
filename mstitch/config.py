@@ -82,7 +82,8 @@ class Params:
             f = data_dir() / f"params_{objective}.json"
             if f.exists():
                 p = p.updated(json.loads(f.read_text(encoding="utf-8")))
-        return p
+        # limits set for this run (--param key=value, from mc-operator's Settings) over everything else
+        return p.updated(RUN_OVERRIDES) if RUN_OVERRIDES else p
 
     @staticmethod
     def overrides(objective: str) -> dict:
@@ -94,7 +95,8 @@ class Params:
         kw = asdict(self)
         for k, v in d.items():
             if k in names:
-                kw[k] = type(getattr(self, k))(v)
+                t = type(getattr(self, k))
+                kw[k] = (str(v).lower() in ("1", "true", "on", "yes")) if t is bool and isinstance(v, str) else t(v)
         return Params(**kw)
 
     def save_overrides(self, objective: str):
@@ -102,6 +104,10 @@ class Params:
         diff = {k: v for k, v in asdict(self).items() if base[k] != v}
         (data_dir() / f"params_{objective}.json").write_text(json.dumps(diff, indent=1), encoding="utf-8")
         return diff
+
+
+# --param key=value from the command line: applied by every Params.load of this run
+RUN_OVERRIDES: dict = {}
 
 
 def objective_key(objective) -> str:
