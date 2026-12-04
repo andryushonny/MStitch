@@ -503,12 +503,23 @@ class Scanner:
         """the focus plane of this sample, measured now when missing, stale or not covering the region"""
         from . import calibrate as C
         from .calib import DOF_UM, SESSION_ITEMS, fit_plane, plane_covers
+        # the points of this objective near the region (the sample may hold old ones elsewhere: they do not count)
+        if len(self.focus_points) >= 3:
+            x0, y0, x1, y1 = self.region
+            mx, my = 0.25 * (x1 - x0) + 500, 0.25 * (y1 - y0) + 500
+            near = [p for p in self.focus_points if x0 - mx <= p[0] <= x1 + mx and y0 - my <= p[1] <= y1 + my]
+            if len(near) >= 3:
+                if len(near) < len(self.focus_points):
+                    self.emit("info", "focus", f"{len(self.focus_points) - len(near)} focus point(s) far from the region left out")
+                self.focus_points = near
         if len(self.focus_points) >= 3:
             d = fit_plane(self.focus_points)
             d["region"] = list(self.region)
             d["source"] = f"{len(self.focus_points)} focus points set in mc-operator for {self.obj}"
             if not plane_covers(d, self.region):
-                raise ScanFailed(f"the focus points of {self.obj} do not surround the region: add points near its corners")
+                # a plane is a plane: beyond its points it is extrapolated, not refused
+                self.emit("warn", "focus", f"the focus points of {self.obj} do not surround the region: the plane is "
+                          "extended beyond them (points near the corners make it surer)")
             # z set by hand is in whole motor steps: the plane cannot fit better than about one step
             from .prep import Z_MOTOR_UM
             lim = max(DOF_UM.get(self.obj, 3) / 4, Z_MOTOR_UM)

@@ -1,6 +1,9 @@
 # Changelog
 
 
+## 2.1.3
+- Focus points: only those near the region count (old ones elsewhere on the sample are left out, said in the log); points not surrounding the region no longer refuse the scan: the plane is extended beyond them, with a warning.
+
 ## 2.1.2
 - Focus points off one plane: the scan names the worst point (where, its z, how far off); the limit is at least one z motor step (z set by hand is in whole steps).
 
