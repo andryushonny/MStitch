@@ -202,6 +202,7 @@ def distortion(m, objective, n=7, step_frac=0.15, n_avg=4, degree=5, boot=20, am
     cal = Calibration(objective, ambient)
     if cal.M is None:
         raise RuntimeError("calibrate the orientation first")
+    _sane_M(cal)
     p = Params.load(cal.obj)
     p.subpatches = 16
     G, ST = _grid_frames(m, cal, step_frac, n, n, n_avg, 30.0, undistort=False)
@@ -256,6 +257,15 @@ def lattice_in_frame(qs: np.ndarray, pitch_px: float, tol=0.06):
     return np.column_stack([np.median(s1, 0), np.median(s2, 0)])
 
 
+def _sane_M(cal):
+    """the orientation's scale against the objective's nominal (4.63 px/um at 10x, in proportion): a matrix from
+    another objective, or a failed fit, would send the stage far off -- refused before anything moves"""
+    from .calib import M_sane
+    ok, msg = M_sane(cal)
+    if not ok:
+        raise RuntimeError(msg)
+
+
 def scale(m, objective, lattice, n=3, overlap=0.3, ambient=None, log=None) -> dict:
     """drawing um -> pixel matrix A from a set of crosses: n x n frames over the lattice, stitched (pairs +
     crosses, A free), every node seen in 1-4 frames; A from all of them, its sigma from the fit"""
@@ -265,6 +275,7 @@ def scale(m, objective, lattice, n=3, overlap=0.3, ambient=None, log=None) -> di
     cal = Calibration(objective, ambient)
     if cal.M is None or cal.distortion is None:
         raise RuntimeError("calibrate the orientation and the distortion first")
+    _sane_M(cal)
     L = LATTICES[lattice]
     p = Params.load(cal.obj)
     W, H = cal.frame_size

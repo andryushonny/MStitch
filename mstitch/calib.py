@@ -39,6 +39,22 @@ DEFAULTS = Path(__file__).parent / "defaults"
 SESSION_ITEMS = {"exposure": 2 * 3600, "focus": 30 * 60, "focus_plane": 2 * 3600}
 AMBIENTS = {"dark": "room dark", "white": "white room light", "yellow": "yellow room light (clean zone)"}
 PER_AMBIENT = ("dark", "flat", "exposure")
+def M_sane(cal) -> tuple[bool, str]:
+    """(ok, why): the orientation matrix's scale within 0.7..1.4 of the objective's nominal"""
+    if cal.M is None:
+        return False, "missing: mstitch calibrate orientation"
+    try:
+        mag = float(cal.obj.rstrip("x"))
+    except ValueError:
+        return True, ""
+    s = float(np.sqrt(abs(np.linalg.det(np.asarray(cal.M, float)))))
+    nom = 0.463 * mag
+    if not 0.7 <= s / nom <= 1.4:
+        return False, (f"orientation of {cal.obj} gives {s:.2f} px/um, expected about {nom:.2f}: it belongs to another "
+                       f"objective or failed -- calibrate the orientation again with {cal.obj} on the microscope")
+    return True, f"{s:.3f} px/um"
+
+
 DOF_UM = {"4x": 30.0, "10x": 8.0, "20x": 3.0, "50x": 1.5, "100x": 0.8}       # depth of field (approx.)
 
 
@@ -158,7 +174,10 @@ class Calibration:
                          AMBIENTS.get(self.ambient, "say what the room light is now: dark, white or yellow")))
         out.append(Check("lattice", lattice in ("el56", "opt30"),
                          f"{lattice}" if lattice else "choose the substrate's lattice: e-beam (el56) or optical (opt30)"))
-        out.append(Check("orientation", "orientation" in it, _src(it.get("orientation")) or "missing: mstitch calibrate orientation"))
+        okM, whyM = M_sane(self) if "orientation" in it else (False, "")
+        out.append(Check("orientation", "orientation" in it and okM,
+                         ((whyM + "; " if okM else whyM + " | ") + _src(it.get("orientation"))) if "orientation" in it
+                         else "missing: mstitch calibrate orientation"))
         if "distortion" in it:
             d = it["distortion"]
             sig = d.get("field_max", 0) / max(d.get("boot_max", 1e9), 1e-9)

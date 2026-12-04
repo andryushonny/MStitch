@@ -1,6 +1,9 @@
 # Changelog
 
 
+## 2.1.8
+- The orientation's scale is checked against the objective's nominal (0.463 px/um per 1x: 4.63 at 10x, 9.3 at 20x, 46 at 100x; 0.7..1.4 of it): beyond it the gate says so, and scale and distortion calibrations refuse before the stage moves (a matrix of another objective sent the stage far off).
+
 ## 2.1.7
 - `--param key=value` (repeatable): any Params value for this run, e.g. the quality limits target_um, max_chi2, max_pair_outliers, max_cross_outliers, stability_um, max_stage_scale_dev, max_A_change, max_passes (mc-operator's Settings pass them).
 
