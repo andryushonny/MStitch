@@ -1,6 +1,9 @@
 # Changelog
 
 
+## 2.1.10
+- Orientation for 20x, 100x: the shift between frames is searched round what a reference predicts (the objective's own sane matrix, else another objective's scaled by the magnifications -- the camera's rotation is the same for all), within a third of it; what stays put on every frame (dust, vignetting) is taken out first; a result off the objective's nominal scale is refused, the old one kept. A bad 20x orientation (0.47 px/um: the sensor's dust read as "no shift") no longer happens, and a bad one no longer steers the next calibration.
+
 ## 2.1.9
 - Scale calibration with a wide lattice (optical 200 um at 20x and up): enough frames to span two pitches each way, and when no single frame holds the lattice, the stage's matrix is the first guess and the crosses across frames fix it.
 

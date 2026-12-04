@@ -149,10 +149,33 @@ def vignetting(m, objective, n=16, span_um=300.0, seed=1, ambient=None, log=None
 
 
 # ----------------------------------------------------------------------------- geometry
+def _reference_M(cal):
+    """the best guess of an objective's stage -> pixel matrix: its own when sane; else another objective's (the
+    camera sits the same way for all of them: the rotation carries over), scaled by the magnifications; else the
+    nominal scale with no rotation"""
+    from .calib import M_sane
+    if cal.M is not None and M_sane(cal)[0]:
+        return np.asarray(cal.M, float)
+    mag = float(cal.obj[:-1])
+    for other in ("10x", "20x", "4x", "50x", "100x"):
+        if other == cal.obj:
+            continue
+        try:
+            c = Calibration(other, cal.ambient)
+        except Exception:                                   # noqa: BLE001
+            continue
+        if c.M is not None and M_sane(c)[0]:
+            return np.asarray(c.M, float) * mag / float(other[:-1])
+    return np.diag([4.63, 4.63]) * mag / 10
+
+
 def _grid_frames(m, cal, step_frac, nx, ny, n_avg, back, undistort=True):
     W, H = cal.frame_size
     x0, y0, z0 = m.stage.position
-    M = cal.M if cal.M is not None else np.diag([4.63, 4.63]) * int(cal.obj[:-1]) / 10
+    from .calib import M_sane
+    # a matrix that fails the sanity check (another objective's, a failed fit) would step off by its error:
+    # the objective's nominal instead
+    M = _reference_M(cal)
     Minv = np.linalg.inv(M)
     pre = Prep(cal)
     if not undistort:
@@ -181,9 +204,27 @@ def orientation(m, objective, step_frac=0.15, n=3, ambient=None, log=None) -> di
     W, H = cal.frame_size
     pairs = find_pairs(np.zeros((len(G), 2)), W // 2, H // 2, 0.0)
     pairs = [pr for pr in pairs if np.linalg.norm(ST[pr.b] - ST[pr.a]) < 2.5 * step_frac * max(W, H) / 4.63 * 10 / int(cal.obj[:-1])]
+    # the shift is searched round what the nominal scale predicts (+-40 % of it, any rotation within that), never
+    # at zero: dust on the sensor and the vignetting stay put between frames and would give "no shift"
+    nom = 0.463 * float(cal.obj[:-1]) / 2                      # half px per um
+    Mref = _reference_M(cal) / 2
+    # the shift predicted by the reference matrix (the rotation carried over from another objective), searched
+    # within a third of it: the e-beam lattice repeats every 90 um, a free search could lock one pitch off
     for pr in pairs:
-        pr.pred = np.zeros(2)
-    register_pairs(pairs, lambda k: G[k], p, R=int(0.45 * min(W, H) / 2))
+        pr.pred = Mref @ (ST[pr.b] - ST[pr.a])
+    band = {id(pr): (nom * np.linalg.norm(ST[pr.b] - ST[pr.a]) * 0.6, nom * np.linalg.norm(ST[pr.b] - ST[pr.a]) * 1.4)
+            for pr in pairs}
+    # what stays put on every frame (dust on the sensor, vignetting, a lamp's pattern) taken out: the median frame
+    fixed = np.median(np.stack(G), 0)
+    G = [g - fixed for g in G]
+    R = int(max(40, 0.35 * max(np.linalg.norm(pr.pred) for pr in pairs)))
+    register_pairs(pairs, lambda k: G[k], p, R=R)
+    for pr in pairs:
+        if pr.ok:
+            L = np.linalg.norm(pr.s)
+            lo, hi = band[id(pr)]
+            if not lo <= L <= hi:
+                pr.ok = False
     ok = [pr for pr in pairs if pr.ok]
     if len(ok) < 4:
         raise RuntimeError(f"orientation: only {len(ok)} good pairs -- move to a place with texture")
@@ -191,6 +232,10 @@ def orientation(m, objective, step_frac=0.15, n=3, ambient=None, log=None) -> di
     s = np.array([pr.s for pr in ok])
     Mh = np.linalg.lstsq(dS, s, rcond=None)[0].T
     res = s - dS @ Mh.T
+    sc = float(np.sqrt(abs(np.linalg.det(2 * Mh))))
+    if not 0.7 <= sc / (2 * nom) <= 1.4:
+        raise RuntimeError(f"orientation: {sc:.2f} px/um, expected about {2 * nom:.2f} for {cal.obj}: the shifts were not "
+                           "found (bare spot, or another objective on the microscope); the old calibration is kept")
     cal.set("orientation", dict(M=(2 * Mh).tolist(), pairs=len(ok), rms_px=float(2 * np.sqrt((res ** 2).sum(1).mean()))), _who(m))
     _say(log, f"orientation: M = {np.round(2 * Mh, 4).tolist()} px/um, residual {2*np.sqrt((res**2).sum(1).mean()):.2f} px")
     return cal.items["orientation"]
