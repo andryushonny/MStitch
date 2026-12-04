@@ -1,5 +1,8 @@
 # Changelog
 
+
+## 2.1.0
+- Focus on hifrac by default (--focus-metric hifrac|sobel|laplace, --hifrac-k per objective); the focus calibration takes +-50 um in the z motor's steps with every metric's curve; --autofocus off scans at the starting z.
 ## 2.0.0
 Rebuilt from scratch.
 - Pure Python on CuPy (NVIDIA card, batched) with a NumPy fallback; the C++/CUDA core, quick/quality modes and
