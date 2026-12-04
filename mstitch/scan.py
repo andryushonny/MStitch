@@ -640,6 +640,12 @@ class Scanner:
                           f"(limit {self.p.stability_um})", diff_um=st)
                 if st <= self.p.stability_um and q["ok"] and results[-2][2]["ok"]:
                     break
+                if st <= self.p.stability_um:
+                    # stable but short of the limits: another pass gives the same answer (the error is systematic:
+                    # calibration, focus, bare frames), so the stitch is finished and shown with what failed
+                    self.emit("warn", "stable", f"{v.name}: as the pass before it, still short of the limits: "
+                              "more passes will not change it; the map is made and the summary says what failed")
+                    break
             if bad or not q["ok"]:
                 self.emit("warn", "reshoot", f"{v.name}: {len(bad)} bad frames / limits not met -- the whole region "
                           "again with the snake shifted", why={int(ids[k]): w for k, w in list(bad.items())[:20]})

@@ -1,6 +1,9 @@
 # Changelog
 
 
+## 2.1.5
+- Passes stop as soon as two give the same answer, even short of the limits: a systematic error is not cured by more passes; the map and the summary come at once, saying what failed.
+
 ## 2.1.4
 - Focus curves (calibration, focus plane) take the mean of 4 frames at every height: one frame's noise hid the peak.
 
