@@ -509,9 +509,17 @@ class Scanner:
             d["source"] = f"{len(self.focus_points)} focus points set in mc-operator for {self.obj}"
             if not plane_covers(d, self.region):
                 raise ScanFailed(f"the focus points of {self.obj} do not surround the region: add points near its corners")
-            if d["rms"] > DOF_UM.get(self.obj, 3) / 4:
-                raise ScanFailed(f"the focus points of {self.obj} are {d['rms']:.2f} um off one plane (limit "
-                                 f"{DOF_UM.get(self.obj, 3) / 4:.2f}): check them")
+            # z set by hand is in whole motor steps: the plane cannot fit better than about one step
+            from .prep import Z_MOTOR_UM
+            lim = max(DOF_UM.get(self.obj, 3) / 4, Z_MOTOR_UM)
+            if d["rms"] > lim:
+                P = np.asarray(self.focus_points, float)
+                c = d["coef"]
+                r = P[:, 2] - (c[0] + c[1] * P[:, 0] + c[2] * P[:, 1])
+                k = int(np.argmax(np.abs(r)))
+                raise ScanFailed(f"the focus points of {self.obj} are {d['rms']:.2f} um off one plane (limit {lim:.2f}); "
+                                 f"the worst: ({P[k, 0]:.0f}, {P[k, 1]:.0f}) z {P[k, 2]:.1f}, {r[k]:+.1f} um off: "
+                                 f"set it again or delete it (Points tool)")
             self.cal.set("focus_plane", d, "mc-operator focus points")
             self.emit("info", "focus", f"focus plane from {len(self.focus_points)} points: tilt {d['tilt_um_per_mm']:.2f} um/mm, "
                       f"off the plane {d['rms']:.2f} um rms")

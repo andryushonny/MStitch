@@ -1,6 +1,9 @@
 # Changelog
 
 
+## 2.1.2
+- Focus points off one plane: the scan names the worst point (where, its z, how far off); the limit is at least one z motor step (z set by hand is in whole steps).
+
 ## 2.1.1
 - CUDA headers come with MStitch (cupy-cuda12x[ctk]): no "Failed to find CUDA headers" on a PC without the CUDA toolkit. The card is used only after the kernels MStitch needs (ndimage, FFT, elementwise) have run on it; otherwise everything runs on the processor, said by `mstitch info`.
 
