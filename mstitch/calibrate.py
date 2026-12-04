@@ -21,7 +21,8 @@ from .config import Params
 from .crosses import LATTICES, assign, detect
 from .optics import Distortion, fit_distortion, frame_geom
 from .plan import Variant, field_um, snake
-from .prep import Prep, half_grey, saturation, sharpness, vignetting_residual
+from . import prep as P
+from .prep import METRICS, Z_MOTOR_UM, Prep, half_grey, saturation, sharpness, vignetting_residual
 from .register import find_pairs, register_pairs
 
 
@@ -323,39 +324,51 @@ def scale(m, objective, lattice, n=3, overlap=0.3, ambient=None, log=None) -> di
 
 
 # ----------------------------------------------------------------------------- focus
-def _focus_scan(m, cal, x, y, zc, span, n, back_z=None):
+def _focus_scan(m, cal, x, y, zc, span, step=None, back_z=None, every=False):
+    """frames from zc - span to zc + span in whole motor steps, always upwards (the z backlash is the same);
+    the peak: a parabola through the 5 smoothed points round the maximum"""
     pre = Prep(cal)
-    zs = zc + np.linspace(-span, span, n)
-    back_z = back_z or span
-    sh = []
+    step = max(1, round((step or Z_MOTOR_UM) / Z_MOTOR_UM)) * Z_MOTOR_UM
+    n = int(round(span / step))
+    zs = zc + np.arange(-n, n + 1) * step
+    back_z = back_z or max(span, 2 * step)
+    curves = {k: [] for k in (METRICS if every else (P.FOCUS["metric"],))}
     m.goto(x=x - 30, y=y - 30, z=zs[0] - back_z)
     m.goto(x=x, y=y)
-    for z in zs:                                       # always upwards: the z backlash is the same
-        f = m.snap(z=z)
-        sh.append(sharpness(pre(f.raw())))
-    sh = np.array(sh)
-    k = int(np.argmax(sh))
-    if 0 < k < n - 1:
-        a, b, c = sh[k - 1], sh[k], sh[k + 1]
-        den = a - 2 * b + c
-        zb = zs[k] + (0.5 * (a - c) / den if den < 0 else 0) * (zs[1] - zs[0])
-    else:
-        zb = zs[k]
-    ok = 0 < k < n - 1 and sh[k] > 1.15 * min(sh[0], sh[-1])
-    return float(zb), float(sh[k]), bool(ok), zs, sh
+    for z in zs:
+        g = pre(m.snap(z=z).raw())
+        for k in curves:
+            curves[k].append(sharpness(g, k))
+    sh = np.array(curves[P.FOCUS["metric"]])
+    sm = np.convolve(np.pad(sh, 1, mode="edge"), [0.25, 0.5, 0.25], "valid")
+    k = int(np.argmax(sm))
+    inside = 2 <= k <= len(zs) - 3
+    zb = zs[k]
+    if inside:
+        t = zs[k - 2:k + 3] - zs[k]
+        c2, c1, _ = np.polyfit(t, sm[k - 2:k + 3], 2)
+        if c2 < 0:
+            zb = zs[k] + float(np.clip(-c1 / (2 * c2), t[0], t[-1]))
+    ratio = 1.03 if P.FOCUS["metric"] == "hifrac" else 1.15
+    ok = inside and sm[k] > ratio * min(sm[0], sm[-1])
+    return float(zb), float(sh[k]), bool(ok), zs, {k2: np.array(v) for k2, v in curves.items()}
 
 
-def focus(m, objective, span=None, n=15, ambient=None, log=None) -> dict:
+def focus(m, objective, span=50.0, ambient=None, log=None) -> dict:
+    """the focus curve +- 50 um round here in the motor's own steps, every metric (the chosen one decides);
+    the stage left at the peak"""
     cal = Calibration(objective, ambient)
-    dof = DOF_UM.get(cal.obj, 3.0)
     x, y, z = m.stage.position
-    span = span or 2 * dof
-    zb, s, ok, zs, sh = _focus_scan(m, cal, x, y, z, span, n)
-    if not ok:                                         # maximum at the edge: once more around it
-        zb, s, ok, zs, sh = _focus_scan(m, cal, x, y, zb, span, n)
-    m.goto(z=zb - span); m.goto(z=zb)
-    cal.set("focus", dict(z=zb, x=x, y=y, sharpness=s, ok=ok, curve=[zs.tolist(), sh.tolist()]), _who(m))
-    _say(log, f"focus: z = {zb:.2f} um, {'at a maximum' if ok else 'NO clear maximum'}")
+    zb, s, ok, zs, cv = _focus_scan(m, cal, x, y, z, span, Z_MOTOR_UM, every=True)
+    _say(log, {"curve": dict(z0=z, z=zs.tolist(), metric=P.FOCUS["metric"], peak=zb if ok else None,
+                             v={k: v.tolist() for k, v in cv.items()})})
+    m.goto(z=zb - 2 * Z_MOTOR_UM); m.goto(z=zb)
+    cal.set("focus", dict(z=zb, x=x, y=y, sharpness=s, ok=ok, metric=P.FOCUS["metric"], k=P.FOCUS["k"],
+                          curve=[zs.tolist(), cv[P.FOCUS["metric"]].tolist()]), _who(m))
+    _say(log, f"focus ({P.FOCUS['metric']}): z = {zb:.2f} um ({zb - z:+.1f} from here), "
+              f"{'at a maximum' if ok else 'NO clear maximum within +-50 um'}")
+    if not ok:
+        raise RuntimeError("no clear focus maximum within +-50 um: focus by hand nearer, on crosses or texture, and calibrate again")
     return cal.items["focus"]
 
 
@@ -367,13 +380,14 @@ def focus_plane(m, objective, region, points=None, span=None, n=11, ambient=None
     x0, y0, x1, y1 = region
     pts = points or [(x0, y0), (x1, y0), (x0, y1), (x1, y1), ((x0 + x1) / 2, (y0 + y1) / 2)]
     z = m.stage.position[2]
-    span = span or 2 * dof
+    span = span or max(2 * dof, 4 * Z_MOTOR_UM)
+    step = max(dof / 2, Z_MOTOR_UM)
     out = []
     for (x, y) in pts:
         zc = out[-1][2] if out else z
-        zb, s, ok, *_ = _focus_scan(m, cal, x, y, zc, span, n)
+        zb, s, ok, *_ = _focus_scan(m, cal, x, y, zc, span, step)
         if not ok:
-            zb, s, ok, *_ = _focus_scan(m, cal, x, y, zb, span, n)
+            zb, s, ok, *_ = _focus_scan(m, cal, x, y, zb, span, step)
         if not ok:
             raise RuntimeError(f"focus plane: no sharpness maximum at ({x:.0f}, {y:.0f}) -- no texture there? choose other points")
         out.append((x, y, zb))

@@ -61,10 +61,39 @@ def saturation(raw, bits: int | None = None) -> dict:
     return dict(p999=p999, p999_frac=p999 / full, saturated=sat, ok=sat < 1e-5 and p999 / full < 0.92)
 
 
-def sharpness(g) -> float:
-    """band-limited gradient energy: Laplacian of a sigma=1 smoothed frame, variance (robust to noise)"""
-    s = ndi.gaussian_filter(asxp(g, xp.float32), 1.0)
-    return float(ndi.laplace(s).var())
+# what "sharp" means for focusing (set from the command line: --focus-metric, --hifrac-k)
+FOCUS = {"metric": "hifrac", "k": 0.15}
+METRICS = ("hifrac", "sobel", "laplace")
+Z_MOTOR_UM = 1 / 0.18                                  # the z motor's step: focus sweeps go in whole steps
+
+
+def hifrac(g, k=None) -> float:
+    """part of the spectrum's power above k (cycles per pixel of the half-size frame) in all of it above 0.005:
+    defocus takes the high k first; a gain on the frame cancels (experiment 05: the one clear peak)"""
+    k = FOCUS["k"] if k is None else k
+    a = asxp(g, xp.float32)
+    F = xp.abs(xp.fft.rfft2(a - a.mean())) ** 2
+    ky = xp.fft.fftfreq(a.shape[0])[:, None]
+    kx = xp.fft.rfftfreq(a.shape[1])[None, :]
+    r = xp.hypot(kx, ky)
+    return float(F[r > k].sum() / max(float(F[r > 0.005].sum()), 1e-30))
+
+
+def sobel(g) -> float:
+    a = asxp(g, xp.float32)
+    gx, gy = ndi.sobel(a, 1), ndi.sobel(a, 0)
+    return float((gx * gx + gy * gy).mean() / max(float(a.mean()) ** 2, 1e-12))
+
+
+def laplace(g) -> float:
+    a = asxp(g, xp.float32)
+    return float(ndi.laplace(ndi.gaussian_filter(a, 1.0)).var() / max(float(a.mean()) ** 2, 1e-12))
+
+
+def sharpness(g, metric=None) -> float:
+    """focus value of a frame by the chosen metric (hifrac by default; sobel, laplace to compare)"""
+    m = metric or FOCUS["metric"]
+    return hifrac(g) if m == "hifrac" else sobel(g) if m == "sobel" else laplace(g)
 
 
 def vignetting_residual(g, sigma: float = 40.0) -> float:

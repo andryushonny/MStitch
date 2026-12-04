@@ -61,3 +61,14 @@ def test_distortion_affine_part_removed():
     A = np.column_stack([p, np.ones(len(p))])
     resid = d - A @ np.linalg.lstsq(A, d, rcond=None)[0]
     assert np.abs(d - resid).max() < 0.15 * np.abs(d).max() + 1e-6
+
+
+def test_hifrac_peak_and_gain():
+    import numpy as np
+    from scipy import ndimage as nd
+    from mstitch.prep import hifrac
+    rng = np.random.default_rng(0)
+    g = nd.gaussian_filter(rng.random((256, 320)), 0.7) * 100 + 50
+    a, b, c = hifrac(g), hifrac(nd.gaussian_filter(g, 2.0)), hifrac(3 * g)
+    assert a > 2 * b
+    assert abs(a - c) < 1e-6 * a

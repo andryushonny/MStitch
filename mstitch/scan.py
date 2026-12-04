@@ -115,7 +115,7 @@ class FrameStore:
 class Scanner:
     def __init__(self, m, objective, region, lattice: str, out, params: Params | None = None, on_event=None,
                  interactive: bool = True, cal: Calibration | None = None, colour: bool = True, ambient: str | None = None,
-                 focus_points=None):
+                 focus_points=None, autofocus: bool = True):
         self.m = m
         self.obj = objective_key(objective)
         self.region = tuple(map(float, region))
@@ -124,6 +124,7 @@ class Scanner:
         self.out = Path(out)
         self.p = params or Params.load(self.obj)
         self.cal = cal or Calibration(self.obj, ambient)
+        self.autofocus = autofocus
         self.focus_points = [tuple(map(float, p)) for p in (focus_points or [])]   # (x, y, z) set by the operator for this objective
         # what the calibrations measured, unless the user set it in the summary window
         ov = Params.overrides(self.obj)
@@ -515,6 +516,16 @@ class Scanner:
             self.emit("info", "focus", f"focus plane from {len(self.focus_points)} points: tilt {d['tilt_um_per_mm']:.2f} um/mm, "
                       f"off the plane {d['rms']:.2f} um rms")
             return
+        if not self.autofocus:
+            # autofocus off: every frame at the z the scan starts at (the operator focused by hand)
+            z = float(self.m.stage.position[2])
+            x0, y0, x1, y1 = self.region
+            d = fit_plane([(x0, y0, z), (x1, y0, z), (x0, y1, z), (x1, y1, z)])
+            d["region"] = list(self.region)
+            d["source"] = "autofocus off: the z the scan started at"
+            self.cal.set("focus_plane", d, "mc-operator, autofocus off")
+            self.emit("info", "focus", f"autofocus off: all frames at z = {z:.2f} um")
+            return
         if self.focus_points:
             self.emit("warn", "focus", f"only {len(self.focus_points)} focus point(s) for {self.obj}: the plane is measured automatically")
         d = self.cal.item("focus_plane")
@@ -525,7 +536,7 @@ class Scanner:
         self.emit("info", "focus", "measuring the focus plane over the region (corners and centre)")
         x0, y0, x1, y1 = self.region
         self.m.goto(x=(x0 + x1) / 2, y=(y0 + y1) / 2)
-        log = lambda s: self.emit("info", "focus", s)
+        log = lambda s: None if isinstance(s, dict) else self.emit("info", "focus", s)
         try:
             C.focus(self.m, self.obj, ambient=self.cal.ambient, log=log)
             C.focus_plane(self.m, self.obj, self.region, ambient=self.cal.ambient, log=log)

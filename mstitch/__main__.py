@@ -65,10 +65,15 @@ def main(argv=None):
     ap.add_argument("--crop", choices=["on", "off"], help="cut the map to one rectangle (default on)")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--focus-points", nargs="*", type=float, default=[], help="x y z triples (um): the operator's focus points of this objective")
+    ap.add_argument("--focus-metric", choices=["hifrac", "sobel", "laplace"], default="hifrac", help="what sharp means for focusing")
+    ap.add_argument("--hifrac-k", type=float, default=0.15, help="hifrac's cut, cycles per pixel of the half-size frame (per objective)")
+    ap.add_argument("--autofocus", choices=["on", "off"], default="on", help="off: no focus measured at the scan's start; z from the focus points, else the z it starts at")
     ap.add_argument("--ask", choices=["dialog", "stdin"], default="dialog", help="how the operator is asked")
     ap.add_argument("--exposure-ms", type=float, help="status: the camera's exposure (else asked from the microscope)")
     ap.add_argument("--light", type=int, help="status: the lamp level (else asked from the microscope)")
     a = ap.parse_args(argv)
+    from . import prep
+    prep.FOCUS.update(metric=a.focus_metric, k=a.hifrac_k)
     global _ASK_STDIN
     _ASK_STDIN = a.ask == "stdin"
 
@@ -103,7 +108,7 @@ def main(argv=None):
     m = _connect(a)
     if a.cmd == "calibrate":
         from . import calibrate as C
-        log = lambda s: _emit(dict(event="calibrate", level="info", msg=s))
+        log = lambda s: _emit(dict(event="curve", level="info", msg="focus curve", **s) if isinstance(s, dict) else dict(event="calibrate", level="info", msg=s))
         it = (a.item or "").replace("-", "_")
         amb = a.ambient
         try:
@@ -144,7 +149,7 @@ def main(argv=None):
             prm.blend = a.blend == "on"
         if a.crop:
             prm.crop = a.crop == "on"
-        sc = Scanner(m, a.objective, a.region, a.lattice, a.out, params=prm, on_event=_emit, interactive=not a.no_summary, ambient=a.ambient,
+        sc = Scanner(m, a.objective, a.region, a.lattice, a.out, params=prm, on_event=_emit, interactive=not a.no_summary, ambient=a.ambient, autofocus=a.autofocus == "on",
                      focus_points=[a.focus_points[i:i + 3] for i in range(0, len(a.focus_points) - 2, 3)])
         try:
             res = sc.run()
