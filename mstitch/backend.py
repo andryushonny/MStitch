@@ -18,7 +18,16 @@ if os.environ.get("MSTITCH_CPU") != "1":
         import cupy as _cp
 
         _cp.cuda.runtime.getDeviceCount()
-        _cp.zeros(1).sum()                       # a real kernel: fails here if the driver/toolkit does not fit
+        # the kernels MStitch really uses: ndimage and elementwise ones are compiled at first use and need the
+        # CUDA headers (cupy-cuda12x[ctk]); a PC missing them falls back to the processor here, not mid-run
+        import cupyx.scipy.ndimage as _ndi
+        a = _cp.random.random((64, 64), dtype=_cp.float32)
+        _ndi.gaussian_filter(a, 1.0).sum()
+        _ndi.sobel(a, 0).sum()
+        _ndi.laplace(a).sum()
+        (_cp.abs(_cp.fft.rfft2(a)) ** 2).sum()
+        _cp.hypot(a, a).max()
+        _cp.cuda.Stream.null.synchronize()
         xp, GPU = _cp, True
     except Exception as e:                       # no cupy, no card, wrong driver
         _why = f"{type(e).__name__}: {e}"

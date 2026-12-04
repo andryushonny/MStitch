@@ -1,6 +1,9 @@
 # Changelog
 
 
+## 2.1.1
+- CUDA headers come with MStitch (cupy-cuda12x[ctk]): no "Failed to find CUDA headers" on a PC without the CUDA toolkit. The card is used only after the kernels MStitch needs (ndimage, FFT, elementwise) have run on it; otherwise everything runs on the processor, said by `mstitch info`.
+
 ## 2.1.0
 - Focus on hifrac by default (--focus-metric hifrac|sobel|laplace, --hifrac-k per objective); the focus calibration takes +-50 um in the z motor's steps with every metric's curve; --autofocus off scans at the starting z.
 ## 2.0.0
