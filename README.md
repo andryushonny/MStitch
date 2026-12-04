@@ -45,7 +45,9 @@ The calibrations measured in the experiments (orientation, distortion; dark and 
 ```
 python -m mstitch scan --objective 10x --ambient dark --lattice el56 --region 0 0 800 600 --out scans/chip7
 ```
-1. gate; temporary space estimated (budget 5 GB, frames deleted at the end);
+1. gate; temporary space estimated (budget 5 GB, frames deleted at the end); a scan of more than 500 frames
+   starts with a ~100-frame trial in the middle of the region and goes on only if it passed; it is stitched in
+   grey (frames kept as 16-bit, compressed: 1/64 count steps, no loss) and its colour map is shrunk to <= 100 MB;
 2. snake, every frame approached from the same side, z from the focus plane; frames corrected on the GPU while
    the stage moves; after 2 rows the pairs are checked and the scan stops at once if they fail (focus, exposure);
 3. linear least squares (pairs + stage): zero approximation;
@@ -56,8 +58,8 @@ python -m mstitch scan --objective 10x --ambient dark --lattice el56 --region 0 
 6. strict limits: held-out crosses vs the lattice (target 0.1 um), chi^2 of pairs and crosses, outlier shares,
    physics (stage scale, A and distortion vs their calibrations); bad frames are taken again by the same snake
    shifted a little in X;
-7. another pass with the grid shifted and the snake from the opposite corner, until two passes agree within
-   0.05 um; then one solve over all frames;
+7. another whole pass with the snake shifted a little and started from the opposite corner (a bad pass is never
+   patched: the whole region is taken again), until two passes agree within 0.05 um; then one solve over all;
 8. map (tiles, nearest frame centre, no ghosting), crosses marked, uncertainty map, summary window:
    **Confirm** (only if all limits are met) or **Decline** (changed parameters kept for the next scan).
 

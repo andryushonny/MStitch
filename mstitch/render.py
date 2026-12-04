@@ -28,7 +28,9 @@ def _footprint(X, B, W, H):
     return X[:, None, :] + corners @ B.T
 
 
-def render_all(sc, P, sol, q, ids, tile=2048, preview_max=3000) -> dict:
+def render_all(sc, P, sol, q, ids, tile=2048, preview_max=3000, draw=None, k=1) -> dict:
+    """draw: the frames (global ids) the map is made of (default all); k: map pixel = k half-size pixels (big
+    scans: colour thumbnails shrunk k times, the map within its size budget)"""
     out = Path(sc.out)
     status = "ok" if q["ok"] else "failed"
     folder = out if q["ok"] else out / "FAILED_preview"
@@ -37,23 +39,29 @@ def render_all(sc, P, sol, q, ids, tile=2048, preview_max=3000) -> dict:
     c, _ = frame_geom(W, H)
     B = sol.B
     A = np.linalg.inv(B)
-    um_px = float(np.sqrt(abs(np.linalg.det(B))))
+    um_px = float(np.sqrt(abs(np.linalg.det(B)))) * k
+    drawn = set(ids if draw is None else draw)
     fp = _footprint(sol.X, B, W, H).reshape(-1, 2)
     lo, hi = fp.min(0), fp.max(0)
     size = np.ceil((hi - lo) / um_px).astype(int) + 1
     origin = lo
     colour = sc.colour
     # grey scaling from a sample of frames
-    smp = np.concatenate([sc.store.grey(k)[::8, ::8].ravel() for k in ids[:: max(1, len(ids) // 20)]])
+    dl = [i for i in ids if i in drawn]
+    smp = np.concatenate([sc.store.grey(i)[::8, ::8].ravel() for i in dl[:: max(1, len(dl) // 20)]])
     g_lo, g_hi = np.percentile(smp, [0.5, 99.5])
 
-    def frame_img(k):
+    def frame_img(fid):
+        """image and its pixel size in half px"""
         if colour:
-            r = sc.store.rgb(k)
+            r = sc.store.rgb(fid)
             if r is not None:
-                return r.astype(np.float32)
-        g = (sc.store.grey(k) - g_lo) / (g_hi - g_lo) * 255
-        return np.repeat(g[..., None], 3, -1)
+                return r.astype(np.float32), (W / r.shape[1])
+        g = (sc.store.grey(fid) - g_lo) / (g_hi - g_lo) * 255
+        if k > 1:
+            h, w = g.shape[0] // k * k, g.shape[1] // k * k
+            g = g[:h, :w].reshape(h // k, k, w // k, k).mean((1, 3))
+        return np.repeat(g[..., None], 3, -1), float(k)
 
     X = sol.X
     names = []
@@ -64,8 +72,8 @@ def render_all(sc, P, sol, q, ids, tile=2048, preview_max=3000) -> dict:
             w, h = min(tile, size[0] - x0), min(tile, size[1] - y0)
             t_lo = origin + um_px * np.array([x0, y0])
             t_hi = origin + um_px * np.array([x0 + w, y0 + h])
-            ff = np.array([k for k in range(len(ids))
-                           if (fp[4 * k:4 * k + 4].max(0) >= t_lo).all() and (fp[4 * k:4 * k + 4].min(0) <= t_hi).all()])
+            ff = np.array([n for n in range(len(ids)) if ids[n] in drawn
+                           and (fp[4 * n:4 * n + 4].max(0) >= t_lo).all() and (fp[4 * n:4 * n + 4].min(0) <= t_hi).all()])
             if not len(ff):
                 continue
             vv, uu = xp.mgrid[0:h, 0:w].astype(xp.float32)
@@ -74,19 +82,21 @@ def render_all(sc, P, sol, q, ids, tile=2048, preview_max=3000) -> dict:
             best = xp.full((h, w), 1e30, xp.float32)
             own = xp.full((h, w), -1, xp.int32)
             img = xp.zeros((h, w, 3), xp.float32)
-            for k in ff:
-                qx = A[0, 0] * (wx - X[k, 0]) + A[0, 1] * (wy - X[k, 1]) + c[0]
-                qy = A[1, 0] * (wx - X[k, 0]) + A[1, 1] * (wy - X[k, 1]) + c[1]
+            for n in ff:
+                qx = A[0, 0] * (wx - X[n, 0]) + A[0, 1] * (wy - X[n, 1]) + c[0]
+                qy = A[1, 0] * (wx - X[n, 0]) + A[1, 1] * (wy - X[n, 1]) + c[1]
                 inside = (qx >= 0) & (qx <= W - 1) & (qy >= 0) & (qy <= H - 1)
-                d = (wx - X[k, 0]) ** 2 + (wy - X[k, 1]) ** 2
+                d = (wx - X[n, 0]) ** 2 + (wy - X[n, 1]) ** 2
                 sel = inside & (d < best)
                 if not bool(sel.any()):
                     continue
                 best = xp.where(sel, d, best)
-                own = xp.where(sel, k, own)
-                fi = asxp(frame_img(ids[k]))
+                own = xp.where(sel, n, own)
+                fimg, kk = frame_img(ids[n])
+                fi = asxp(fimg)
+                ty_, tx_ = (qy - (kk - 1) / 2) / kk, (qx - (kk - 1) / 2) / kk     # into the (shrunk) image
                 for ch in range(3):
-                    v = ndi.map_coordinates(fi[..., ch], xp.stack([qy, qx]), order=1, mode="nearest")
+                    v = ndi.map_coordinates(fi[..., ch], xp.stack([ty_, tx_]), order=1, mode="nearest")
                     img[..., ch] = xp.where(sel, v, img[..., ch])
             rgba = xp.concatenate([xp.clip(img, 0, 255), xp.where(own >= 0, 255, 0)[..., None].astype(xp.float32)], -1)
             rgba = asnp(rgba).astype(np.uint8)

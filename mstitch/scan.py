@@ -52,41 +52,59 @@ class ScanFailed(RuntimeError):
 
 # ----------------------------------------------------------------------------- temporary frames
 class FrameStore:
-    """prepared frames on disk (float16 grey, uint8 RGB), with a small cache; deleted at the end"""
+    """Prepared frames on disk, deleted at the end.
+    grey:   uint16 = round(64 * grey), zlib -- steps of 1/64 count, 50x finer than the sensor's own 1 count, so
+            the stitch loses nothing (the grey frame is what is registered); about half the size of float16
+    colour: 'full' -- half-size RGB per frame (scans up to big_scan frames);
+            'thumb' -- RGB shrunk by `k` (block mean), so the whole colour map fits map_budget_mb;
+            None -- no colour."""
 
-    def __init__(self, budget_gb: float, root: Path | None = None):
+    SCALE = 64.0
+
+    def __init__(self, budget_gb: float, root: Path | None = None, colour: str | None = "full", k: int = 1):
         self.dir = Path(tempfile.mkdtemp(prefix="mstitch_", dir=root))
         self.budget = budget_gb * 2**30
-        self.bytes = 0
-        self.meta = []                     # per frame: dict(id, stage, cmd, row, col, pass, sharp)
+        self.colour, self.k = colour, max(int(k), 1)
+        self.meta = []                     # per frame: dict(id, stage, cmd, row, col, tag, sharp)
         self._cache: dict = {}
         self._lock = threading.Lock()
 
+    @property
+    def bytes(self) -> int:
+        return sum(f.stat().st_size for f in self.dir.glob("*.npz"))
+
     def add(self, g, rgb, meta) -> int:
         k = len(self.meta)
-        g16 = asnp(g).astype(np.float16)
-        np.save(self.dir / f"g{k:05d}.npy", g16)
-        self.bytes += g16.nbytes
-        if rgb is not None:
+        g16 = np.clip(np.round(asnp(g) * self.SCALE), 0, 65535).astype(np.uint16)
+        np.savez_compressed(self.dir / f"g{k:05d}.npz", g=g16)
+        if rgb is not None and self.colour:
             r8 = asnp(rgb)
-            np.save(self.dir / f"c{k:05d}.npy", r8)
-            self.bytes += r8.nbytes
-        if self.bytes > self.budget:
-            raise ScanFailed(f"temporary frames exceed the budget ({self.budget/2**30:.1f} GB): scan a smaller region")
+            if self.colour == "thumb" and self.k > 1:
+                h, w = r8.shape[0] // self.k * self.k, r8.shape[1] // self.k * self.k
+                r8 = r8[:h, :w].reshape(h // self.k, self.k, w // self.k, self.k, 3).mean((1, 3)).astype(np.uint8)
+            np.savez_compressed(self.dir / f"c{k:05d}.npz", c=r8)
         self.meta.append(dict(meta, id=k))
+        if k % 20 == 0 and self.bytes > self.budget:
+            raise ScanFailed(f"temporary frames exceed the budget ({self.budget/2**30:.1f} GB): scan a smaller region")
         return k
 
     def grey(self, k):
         with self._lock:
             if k not in self._cache:
-                if len(self._cache) > 64:
+                if len(self._cache) > 96:
                     self._cache.pop(next(iter(self._cache)))
-                self._cache[k] = np.load(self.dir / f"g{k:05d}.npy").astype(np.float32)
+                self._cache[k] = np.load(self.dir / f"g{k:05d}.npz")["g"].astype(np.float32) / self.SCALE
             return self._cache[k]
 
     def rgb(self, k):
-        f = self.dir / f"c{k:05d}.npy"
-        return np.load(f) if f.exists() else None
+        f = self.dir / f"c{k:05d}.npz"
+        return np.load(f)["c"] if f.exists() else None
+
+    def drop_grey(self, ids):
+        """the grey frames of a finished pass (its pairs and crosses are measured): disk back"""
+        for k in ids:
+            (self.dir / f"g{k:05d}.npz").unlink(missing_ok=True)
+            self._cache.pop(k, None)
 
     def cleanup(self):
         shutil.rmtree(self.dir, ignore_errors=True)
@@ -144,15 +162,27 @@ class Scanner:
             raise NotReady(checks)
         W, H = self.cal.frame_size
         plan0, _ = snake(self.region, self.cal.M, W, H, self.p.overlap)
-        per = (W // 2) * (H // 2) * (2 + (3 if self.colour else 0))
-        need = len(plan0) * per * (self.p.max_passes * 1.3)
+        n = len(plan0)
+        self.n_frames = n
+        px = (W // 2) * (H // 2)
+        # big scans: grey for the stitch, a colour map shrunk to map_budget_mb for the eye (mc-operator)
+        self.big = n > self.p.big_scan
+        if self.big:
+            area = n * px * (1 - self.p.overlap) ** 2                      # map pixels at full resolution
+            self.k = max(1, int(np.ceil(np.sqrt(area * 3 * 1.1 / (self.p.map_budget_mb * 2**20)))))
+            self.colour_mode = "thumb" if self.colour else None
+        else:
+            self.k, self.colour_mode = 1, ("full" if self.colour else None)
+        grey = 1.25 * px                                                    # bytes per frame, compressed (measured)
+        col = 0 if not self.colour_mode else (3 * px * 0.6 if self.k == 1 else 3 * px / self.k ** 2)
+        # big scans keep only the frames of the pass being taken (earlier passes: pairs and crosses kept)
+        need = n * (grey + col) * (1.2 if self.big else self.p.max_passes)
         if need > self.p.temp_budget_gb * 2**30:
-            if self.colour and len(plan0) * (W // 2) * (H // 2) * 2 * self.p.max_passes * 1.3 <= self.p.temp_budget_gb * 2**30:
-                self.colour = False
-                self.emit("warn", "gate", "map will be grey: colour frames would not fit the temporary budget")
-            else:
-                raise ScanFailed(f"{len(plan0)} frames x {self.p.max_passes} passes need {need/2**30:.1f} GB > "
-                                 f"{self.p.temp_budget_gb} GB budget: scan a smaller region")
+            raise ScanFailed(f"{n} frames need {need/2**30:.1f} GB of temporary space > {self.p.temp_budget_gb} GB: "
+                             "scan a smaller region")
+        if self.big:
+            self.emit("info", "plan", f"{n} frames: stitched in grey, the colour map shrunk {self.k}x to <= "
+                      f"{self.p.map_budget_mb:.0f} MB")
         self.emit("info", "plan", f"{len(plan0)} frames per pass, up to {self.p.max_passes} passes", frames=len(plan0),
                   backend=backend.info())
 
@@ -174,7 +204,7 @@ class Scanner:
                     raw, meta = item
                     g = self.prep(raw)
                     meta["sharp"] = sharpness(g)
-                    rgb = self.prep.rgb(raw) if self.colour else None
+                    rgb = self.prep.rgb(raw) if self.store.colour else None
                     k = self.store.add(g, rgb, meta)
                     new_ids.append(k)
                 except Exception as e:                          # noqa: BLE001
@@ -512,7 +542,7 @@ class Scanner:
             return dict(ok=False, error=str(e), log=self.log)
         self.prep = Prep(self.cal)
         self.B_cal = np.linalg.inv(self.cal.A_half)
-        self.store = FrameStore(self.p.temp_budget_gb)
+        self.store = FrameStore(self.p.temp_budget_gb, colour=self.colour_mode, k=self.k)
         try:
             return self._run()
         except (ScanFailed, NotReady) as e:
@@ -523,44 +553,70 @@ class Scanner:
                 self.store.cleanup()
                 self.emit("info", "cleanup", "temporary frames deleted")
 
+    def trial(self):
+        """a big scan starts with a trial: ~100 frames in the middle of the region, stitched and checked like the
+        real one (2 passes); the scan goes on only if it passed, with the time per frame measured"""
+        W, H = self.cal.frame_size
+        from .plan import field_um
+        f = field_um(self.cal.M, W, H) * (1 - self.p.overlap)
+        n = int(np.sqrt(self.p.trial_frames))
+        cx, cy = (self.region[0] + self.region[2]) / 2, (self.region[1] + self.region[3]) / 2
+        sub = (cx - n * f[0] / 2, cy - n * f[1] / 2, cx + n * f[0] / 2, cy + n * f[1] / 2)
+        if sub[2] - sub[0] >= self.region[2] - self.region[0] and sub[3] - sub[1] >= self.region[3] - self.region[1]:
+            return None
+        self.emit("info", "trial", f"trial scan: ~{n * n} frames in the middle of the region, 2 passes")
+        p = self.p.updated({"max_passes": 2, "trial_frames": 0})
+        t = time.time()
+        tr = Scanner(self.m, self.obj, sub, self.lattice, self.out / "trial", params=p, on_event=self.on_event,
+                     interactive=False, cal=self.cal, colour=False, ambient=self.cal.ambient,
+                     focus_points=self.focus_points)
+        tr.on_event = lambda e: self.on_event(dict(e, msg="trial: " + e.get("msg", "")))
+        res = tr.run()
+        shutil.rmtree(self.out / "trial", ignore_errors=True)
+        q = res.get("quality", {})
+        if not res.get("ok"):
+            raise ScanFailed("trial scan failed, the big scan is not started: " + ("; ".join(q.get("fails", [])) or res.get("error", "")))
+        per = (time.time() - t) / max(len(tr.store.meta), 1)
+        eta = per * self.n_frames * 2 / 60
+        self.emit("info", "trial", f"trial passed: held-out crosses {q.get('holdout_rms_um', float('nan')):.3f} um; "
+                  f"the scan will take about {eta:.0f} min for 2 passes", eta_min=eta)
+        return q
+
     def _run(self):
         W, H = self.cal.frame_size
-        variants = [Variant((0, 0), 0, "pass 1"), Variant((0.37, 0.29), 3, "pass 2"),
-                    Variant((0.61, 0.13), 1, "pass 3"), Variant((0.19, 0.71), 2, "pass 4")]
-        passes = []                                     # (variant, ids)
-        results = []
+        if self.big and self.p.trial_frames:
+            self.trial()
+        # every pass is a whole new snake: shifted by a little (reshoot_shift_frac of the field) and started from
+        # the opposite corner, so the result cannot depend on where and how the snake went
+        sh = self.p.reshoot_shift_frac
+        variants = [Variant((0, 0), 0, "pass 1"), Variant((sh, sh * 0.7), 3, "pass 2"),
+                    Variant((2 * sh, sh * 0.3), 1, "pass 3"), Variant((3 * sh, sh), 2, "pass 4")]
+        passes, results = [], []
         for v in variants[:self.p.max_passes]:
             plan, pitch = snake(self.region, self.cal.M, W, H, self.p.overlap, v)
+            if self.big and passes:                     # the previous pass's frames: measured, not needed any more
+                self.store.drop_grey(passes[-1][1])
             ids = self.capture(plan, v.name, early_check=not passes)
             self._register_new(ids)
-            pos = {(self.store.meta[k]["row"], self.store.meta[k]["col"]): k for k in ids}
-            # reshoot rounds: the same snake, a little to the side, only the bad frames
-            for r in range(self.p.max_reshoot_rounds + 1):
-                P, sol = self._solve_and_find(ids, v.name)
-                q = self.quality(P, sol)
-                bad = self.bad_frames(P, sol, ids)
-                self._report(v.name, q, bad, ids)
-                if not bad or r == self.p.max_reshoot_rounds:
-                    break
-                keep = {(self.store.meta[ids[k]]["row"], self.store.meta[ids[k]]["col"]) for k in bad}
-                dx = self.p.reshoot_shift_frac * pitch[0] * (r + 1)
-                rplan = shifted(plan, dx, keep)
-                self.emit("warn", "reshoot", f"{v.name}: taking {len(rplan)} frames again (snake shifted by {dx:.1f} um)",
-                          frames=[int(ids[k]) for k in bad], why={int(ids[k]): w for k, w in bad.items()})
-                new = self.capture(rplan, f"{v.name} reshoot {r + 1}", early_check=False)
-                self._register_new(new, against=ids)
-                ids = ids + new
+            P, sol = self._solve_and_find(ids, v.name)
+            q = self.quality(P, sol)
+            bad = self.bad_frames(P, sol, ids)
+            self._report(v.name, q, bad, ids)
             passes.append((v, ids))
             results.append((P, sol, q))
             if len(passes) >= 2:
                 st = self._stability(results[-2], results[-1])
                 self.emit("info", "stability", f"passes {len(passes)-1} and {len(passes)} differ by {st:.3f} um "
                           f"(limit {self.p.stability_um})", diff_um=st)
-                if st <= self.p.stability_um and q["ok"]:
+                if st <= self.p.stability_um and q["ok"] and results[-2][2]["ok"]:
                     break
-        # one solve over all frames of all passes
+            if bad or not q["ok"]:
+                self.emit("warn", "reshoot", f"{v.name}: {len(bad)} bad frames / limits not met -- the whole region "
+                          "again with the snake shifted", why={int(ids[k]): w for k, w in list(bad.items())[:20]})
+        # one solve over the passes (big scans: no pairs between passes -- each pass is held by the crosses)
         all_ids = sorted({k for _, ids in passes for k in ids})
-        self._register_new(all_ids, cross_pass=True)
+        if not self.big:
+            self._register_new(all_ids, cross_pass=True)
         P, sol = self._solve_and_find(all_ids, "final")
         q = self.quality(P, sol)
         if len(passes) >= 2:
@@ -573,7 +629,9 @@ class Scanner:
             q["ok"] = False
         self._report("final", q, {}, all_ids)
         from .render import render_all
-        res = render_all(self, P, sol, q, all_ids)
+        # the map from the frames still on disk (big scans: the last pass), placed by the solve over all passes
+        on_disk = [k for k in all_ids if (self.store.dir / f"g{k:05d}.npz").exists()]
+        res = render_all(self, P, sol, q, all_ids, draw=on_disk, k=self.k)
         if self.interactive:
             from .summary import show_summary
             decision, changed = show_summary(res, self.p, self.obj)
@@ -584,8 +642,8 @@ class Scanner:
         else:
             res["decision"] = "confirm" if q["ok"] else "decline"
         res["ok"] = bool(q["ok"]) and res["decision"] == "confirm"
-        (self.out / "result.json").write_text(json.dumps({k: v for k, v in res.items() if k != "figures"}, indent=1,
-                                                         default=_js), encoding="utf-8")
+        (self.out / "result.json").write_text(json.dumps({k: v for k, v in res.items() if k not in ("figures", "windows")},
+                                                         indent=1, default=_js), encoding="utf-8")
         if q["ok"]:
             self.emit("info", "done", f"map ready: {self.out}", out=str(self.out), quality=q)
         else:

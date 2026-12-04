@@ -56,7 +56,7 @@ class Params:
     max_A_change: float = 0.002     # scale/rotation vs the calibration (relative)
     stability_um: float = 0.05      # passes must agree within this
     max_passes: int = 4
-    max_reshoot_rounds: int = 3
+    max_reshoot_rounds: int = 3       # (kept for old parameter files; every retake is a whole shifted pass now)
     early_check_rows: int = 2       # after this many rows the pairs are checked, and the scan stops if bad
     early_max_bad: float = 0.30
     # --- acquisition
@@ -64,7 +64,10 @@ class Params:
     back_um: float = 30.0           # every frame approached from x-, y-
     settle_ms: float = 30.0
     average: int = 1
-    reshoot_shift_frac: float = 0.10  # reshoot pass: the same snake shifted by this part of the field in X
+    reshoot_shift_frac: float = 0.10  # every next pass: the snake shifted by this part of the pitch
+    big_scan: int = 500               # above: stitched in grey, colour map shrunk to map_budget_mb
+    map_budget_mb: float = 100.0
+    trial_frames: int = 100           # a big scan starts with a trial of this many frames (0: none)
     # --- disk
     temp_budget_gb: float = 5.0
     keep_frames: bool = False

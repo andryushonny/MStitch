@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 
-def run_sim(out="sim_scan", interactive=False, region=(0, 0, 600, 450), lattice="el56", seed=0, quick=False, home=None):
+def run_sim(out="sim_scan", interactive=False, region=(0, 0, 600, 450), lattice="el56", seed=0, quick=False, home=None, params=None):
     home = Path(home) if home else Path(tempfile.mkdtemp(prefix="mstitch_home_"))
     os.environ["MSTITCH_HOME"] = str(home)
     from . import calibrate as C
@@ -38,6 +38,8 @@ def run_sim(out="sim_scan", interactive=False, region=(0, 0, 600, 450), lattice=
              ("orientation", lambda: C.orientation(m, obj, ambient='dark', log=log)),
              ("distortion", lambda: C.distortion(m, obj, n=5, step_frac=0.2, n_avg=2, boot=6, ambient='dark', log=log)),
              ("scale", lambda: C.scale(m, obj, lattice, n=3, ambient='dark', log=log)),
+             ("stage", lambda: C.stage(m, obj, n=4, ambient='dark', log=log)),
+             ("filter", lambda: C.filter_band(m, obj, ambient='dark', log=log)),
              ("focus", lambda: C.focus(m, obj, ambient='dark', log=log)),
              ("focus_plane", lambda: C.focus_plane(m, obj, region, ambient='dark', log=log))]
     for name, fn in steps:
@@ -57,7 +59,7 @@ def run_sim(out="sim_scan", interactive=False, region=(0, 0, 600, 450), lattice=
     print(f"distortion error vs truth: {2*np.sqrt(((dl - m.D.delta(p))**2).sum(1).mean()):.3f} px rms (full), "
           f"truth max {2*np.hypot(*m.D.delta(p).T).max():.2f} px")
     from .config import Params
-    pr = Params(max_passes=2 if quick else 3, max_reshoot_rounds=1)
+    pr = Params(max_passes=2 if quick else 3, max_reshoot_rounds=1, **(params or {}))
     sc = Scanner(m, obj, region, lattice, out, params=pr, interactive=interactive, cal=cal)
     res = sc.run()
     print(json.dumps({k: res.get(k) for k in ("ok", "status", "decision")}, default=str))
