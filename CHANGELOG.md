@@ -1,6 +1,9 @@
 # Changelog
 
 
+## 2.1.4
+- Focus curves (calibration, focus plane) take the mean of 4 frames at every height: one frame's noise hid the peak.
+
 ## 2.1.3
 - Focus points: only those near the region count (old ones elsewhere on the sample are left out, said in the log); points not surrounding the region no longer refuse the scan: the plane is extended beyond them, with a warning.
 

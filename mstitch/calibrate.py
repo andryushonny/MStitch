@@ -324,7 +324,7 @@ def scale(m, objective, lattice, n=3, overlap=0.3, ambient=None, log=None) -> di
 
 
 # ----------------------------------------------------------------------------- focus
-def _focus_scan(m, cal, x, y, zc, span, step=None, back_z=None, every=False):
+def _focus_scan(m, cal, x, y, zc, span, step=None, back_z=None, every=False, n_avg=4):
     """frames from zc - span to zc + span in whole motor steps, always upwards (the z backlash is the same);
     the peak: a parabola through the 5 smoothed points round the maximum"""
     pre = Prep(cal)
@@ -336,7 +336,10 @@ def _focus_scan(m, cal, x, y, zc, span, step=None, back_z=None, every=False):
     m.goto(x=x - 30, y=y - 30, z=zs[0] - back_z)
     m.goto(x=x, y=y)
     for z in zs:
-        g = pre(m.snap(z=z).raw())
+        acc = m.snap(z=z).raw().astype(np.float32)
+        for _ in range(n_avg - 1):                     # the mean of n_avg frames: the noise down by sqrt(n_avg)
+            acc += m.snap().raw()
+        g = pre(acc / n_avg)
         for k in curves:
             curves[k].append(sharpness(g, k))
     sh = np.array(curves[P.FOCUS["metric"]])
