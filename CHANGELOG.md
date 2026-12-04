@@ -1,6 +1,10 @@
 # Changelog
 
 
+## 2.1.11
+- Pair residuals beyond max_chi2 fail the stitch only when the held-out crosses miss the target too; when the crosses meet it, the pairs' ECC sigma is merely optimistic (real frames) -- a warning.
+- An event "summary" when the summary window opens: the stitch's time ends there, the operator's begins.
+
 ## 2.1.10
 - Orientation for 20x, 100x: the shift between frames is searched round what a reference predicts (the objective's own sane matrix, else another objective's scaled by the magnifications -- the camera's rotation is the same for all), within a third of it; what stays put on every frame (dust, vignetting) is taken out first; a result off the objective's nominal scale is refused, the old one kept. A bad 20x orientation (0.47 px/um: the sensor's dust read as "no shift") no longer happens, and a bad one no longer steers the next calibration.
 

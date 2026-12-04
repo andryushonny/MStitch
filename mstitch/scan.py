@@ -454,10 +454,17 @@ class Scanner:
             fails.append(f"pair outliers {100*q['pair_outliers']:.1f} % > {100*p.max_pair_outliers:.0f} %")
         if q["cross_outliers"] > p.max_cross_outliers:
             fails.append(f"cross outliers {100*q['cross_outliers']:.1f} % > {100*p.max_cross_outliers:.0f} %")
-        if q["pair_var_factor"] > p.max_chi2:
-            fails.append(f"pair residuals {np.sqrt(q['pair_var_factor']):.1f}x their ECC sigma (limit {np.sqrt(p.max_chi2):.0f}x): "
-                         "the shifts disagree -- distortion or scale calibration off, or the stage moved during exposure")
         q["warnings"] = []
+        if q["pair_var_factor"] > p.max_chi2:
+            msg = (f"pair residuals {np.sqrt(q['pair_var_factor']):.1f}x their ECC sigma (limit {np.sqrt(p.max_chi2):.0f}x)")
+            # the crosses are the truth: when the held-out ones meet the target, the pairs' formal sigma is only
+            # optimistic (real frames: correlated noise, texture-poor overlaps) -- weighed down by the solve, said,
+            # not a failure
+            if self.L and np.isfinite(q["holdout_rms_um"]) and q["holdout_rms_um"] <= p.target_um:
+                q["warnings"].append(msg + ": the held-out crosses meet the target, the pairs' sigma is just optimistic")
+            else:
+                fails.append(msg + ": the shifts disagree -- distortion or scale calibration off, or the stage moved "
+                                   "during exposure")
         if max(abs(s - 1) for s in sc) > p.max_stage_scale_dev:
             fails.append(f"stage scale {sc.round(4).tolist()} off by > {100*p.max_stage_scale_dev:.1f} %: the stage's "
                          "predictions miss -- recalibrate the orientation")
@@ -670,6 +677,8 @@ class Scanner:
         res = render_all(self, P, sol, q, all_ids, draw=on_disk, k=self.k)
         if self.interactive:
             from .summary import show_summary
+            # the stitch is done here: what follows is the operator's time at the summary window
+            self.emit("info", "summary", "the summary window is open: confirm or decline it")
             decision, changed = show_summary(res, self.p, self.obj)
             res["decision"] = decision
             if decision == "decline" and changed:
