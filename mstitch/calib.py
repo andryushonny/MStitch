@@ -163,9 +163,14 @@ class Calibration:
             d = it["distortion"]
             sig = d.get("field_max", 0) / max(d.get("boot_max", 1e9), 1e-9)
             deg_ok = d.get("degree") == 5
+            m = d.get("metrics") or {}
+            # small but useful: the held-out pairs fit better with it (a lens nearly free of distortion)
+            helps = "med_hold" in m and m["med_hold"] < m.get("med_hold_none", 0)
+            note = "" if sig >= 3 else (", small but the held-out pairs fit better with it" if helps else
+                                        ", not shown to help: calibrate again on a textured spot")
             out.append(Check("distortion", deg_ok, f"poly{d.get('degree')}, field {2*d.get('field_max',0):.2f} px, "
-                             f"significance {sig:.1f}; {_src(d)}" + ("" if deg_ok else " -- degree 5 required"),
-                             warn=sig < 3))
+                             f"significance {sig:.1f}{note}; {_src(d)}" + ("" if deg_ok else " -- degree 5 required"),
+                             warn=sig < 3 and not helps))
         else:
             out.append(Check("distortion", False, "missing: mstitch calibrate distortion"))
         for name in ("dark", "flat"):

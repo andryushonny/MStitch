@@ -1,6 +1,9 @@
 # Changelog
 
 
+## 2.1.6
+- Distortion of a lens nearly free of it (10x): below 3 sigma but the held-out pairs fit better with it -- kept, and the gate says OK. Refused only when it does not help either (a bare spot: calibrate on crosses or flakes).
+
 ## 2.1.5
 - Passes stop as soon as two give the same answer, even short of the limits: a systematic error is not cured by more passes; the map and the summary come at once, saying what failed.
 

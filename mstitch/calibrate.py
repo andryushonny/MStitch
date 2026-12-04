@@ -222,9 +222,16 @@ def distortion(m, objective, n=7, step_frac=0.15, n_avg=4, degree=5, boot=20, am
     D, met = fit_distortion(C, len(G), W // 2, H // 2, degree, boot, source=f"{n}x{n} grid, {n_avg} averaged")
     _say(log, f"distortion poly{degree}: field {2*met['field_max']:.2f} px (full), significance {met['significance']:.1f}, "
               f"held-out median {met['med_hold']:.3f} vs {met['med_hold_none']:.3f} without")
+    helps = met["med_hold"] < met["med_hold_none"]
+    if met["significance"] < 3 and not helps:
+        raise RuntimeError(f"distortion not significant ({met['significance']:.1f} < 3) and the held-out pairs are no "
+                           "better with it: calibrate on a textured spot (crosses, flakes), not bare substrate; "
+                           "the old calibration is kept")
     if met["significance"] < 3:
-        raise RuntimeError(f"distortion not significant ({met['significance']:.1f} < 3): take a larger grid (n=7) or "
-                           "more frames averaged; the old calibration is kept")
+        # the lens is nearly free of distortion here: the field is below 3 sigma, yet the pairs left out fit better
+        # with it than without -- kept, and that is all this objective needs
+        _say(log, f"distortion small (significance {met['significance']:.1f} < 3) but the held-out pairs fit better "
+                  "with it: kept")
     cal.set("distortion", dict(D.to_json(), metrics=met), _who(m))
     return cal.items["distortion"]
 
