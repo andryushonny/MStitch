@@ -70,13 +70,14 @@ class Check:
 
 
 class Calibration:
-    def __init__(self, objective, ambient: str | None = None):
+    def __init__(self, objective, ambient: str | None = None, root=None):
+        """root: a folder of its own (a scan session's copy of the calibrations) instead of this PC's"""
         self.obj = objective_key(objective)
         if ambient is not None and ambient not in AMBIENTS:
             raise ValueError(f"ambient must be one of {list(AMBIENTS)}")
         self.ambient = ambient
-        self.dir = data_dir() / "calib" / self.obj
-        if not (self.dir / "calib.json").exists() and (DEFAULTS / self.obj).exists():
+        self.dir = Path(root) if root else data_dir() / "calib" / self.obj
+        if root is None and not (self.dir / "calib.json").exists() and (DEFAULTS / self.obj).exists():
             shutil.copytree(DEFAULTS / self.obj, self.dir, dirs_exist_ok=True)
         self.dir.mkdir(parents=True, exist_ok=True)
         f = self.dir / "calib.json"

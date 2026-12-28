@@ -179,7 +179,8 @@ def render_all(sc, P, sol, q, ids, tile=2048, preview_max=3000, draw=None, k=1) 
                 for (n, sl, qx, qy, inside, d) in geo:
                     edge = xp.minimum(xp.minimum(qx, W - 1 - qx), xp.minimum(qy, H - 1 - qy)) / k
                     bs = best[sl]
-                    wgt = xp.exp(-(d - bs) / (band_px / 3)) * xp.clip(edge / band_px, 0, 1) * inside
+                    # (where this frame is not, best may be "none yet": the difference clipped, no overflow)
+                    wgt = xp.exp(-xp.clip(d - bs, 0, 4 * band_px) / (band_px / 3)) * xp.clip(edge / band_px, 0, 1) * inside
                     wgt = xp.where(d - bs > band_px, 0, wgt)
                     if not bool((wgt > 0).any()):
                         continue

@@ -1,6 +1,16 @@
 # Changelog
 
 
+## 2.3.0
+Take the frames now, stitch later, anywhere -- and lose nothing on the way.
+- Every scan keeps its frames in `DIR/session/` with the plan, the parameters and a copy of the calibrations (they are no longer temporary). Each file is written whole or not at all (temporary name, fsync, rename), then logged in `frames.jsonl` with its sha256.
+- `scan --capture-only`: take the frames and stop. `stitch --out DIR`: stitch a session without the microscope, here or on another PC. `scan --resume --out DIR`: go on with an interrupted session (power cut, Ctrl+C, lost link) -- only the frames not on the disk are taken.
+- The microscope not answering: every move and frame tried again for about 2 min before the scan stops (the frames so far kept, `--resume` goes on).
+- Before stitching every file is checked: a damaged grey frame is made again from its raw frame (`--keep-raw`), a damaged colour file is drawn in grey, a lost frame is left out and named (a warning in the quality).
+- The disk's free space is checked before the scan (instead of the temporary budget).
+- Map: no overflow warning at the map's edges.
+
+
 ## 2.2.0
 The stitch made simple and fast: what does not add accuracy is gone.
 - Pairs: one filtered phase correlation per pair, its peak to 1/50 px by the upsampled DFT, once more at the found shift (takes out the window's bias); no ECC iterations, no sub-patches in a scan (ECC stays for the calibrations). About 5x less time per pair, the shift as accurate (0.002-0.01 px rms on test frames).

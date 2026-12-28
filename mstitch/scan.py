@@ -4,7 +4,7 @@ r"""A scan, from the gate to the confirmed map.
     result = sc.run()            # events go to sc.on_event (JSON lines on the command line)
 
 1  gate: every calibration of the objective present and fresh (calib.Calibration.check), the lattice chosen, the
-   temporary space within the budget -- otherwise refused before the stage moves.
+   free disk space for the frames -- otherwise refused before the stage moves.
 2  pass: the snake; frames prepared on the GPU while the stage moves (dark, flat, half-size grey, distortion) and
    registered in batches as soon as both frames of a pair are in.  After the first rows the pairs are checked:
    if too many fail (focus, exposure, an empty substrate), the scan stops at once and says why.
@@ -18,7 +18,7 @@ r"""A scan, from the gate to the confirmed map.
    distortion already taken out of the frames.  The sigmas from the residuals (robust), outliers out, again.
 6  quality: held-out crosses vs the lattice (the truth), outlier shares, physics (stage scale, scale vs its
    calibration).  The frames that failed are named.
-7  map + crosses + summary; the temporary frames are deleted.  If the limits are not met the scan is reported
+7  map + crosses + summary; the frames stay in out/session (stitch again: mstitch stitch).  If the limits are not met the scan is reported
    as FAILED and no map is offered as the result.
 """
 from __future__ import annotations
@@ -26,7 +26,6 @@ from __future__ import annotations
 import json
 import queue
 import shutil
-import tempfile
 import threading
 import time
 from dataclasses import asdict, replace
@@ -50,43 +49,142 @@ class ScanFailed(RuntimeError):
     pass
 
 
-# ----------------------------------------------------------------------------- temporary frames
+# ----------------------------------------------------------------------------- the frames, on disk, kept
+def _atomic_npz(path: Path, **arrays) -> str:
+    """write an .npz so that a crash, a pulled cable or a full disk never leaves a half file under its name:
+    a temporary name, flushed to the disk, then renamed.  Returns the file's sha256."""
+    import hashlib
+    import io
+    import os
+    buf = io.BytesIO()
+    np.savez_compressed(buf, **arrays)
+    data = buf.getvalue()
+    tmp = path.with_name(path.name + ".part")
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha(path: Path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def write_json(path: Path, obj):
+    """a JSON file replaced whole or not at all"""
+    import os
+    tmp = path.with_name(path.name + ".part")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps(obj, indent=1, default=_js))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
 class FrameStore:
-    """Prepared frames on disk, deleted at the end.
+    """Prepared frames of one session, kept on disk (out/session/frames) -- the scan's raw material: they are
+    not deleted, so the stitch can be run again later, elsewhere (mstitch stitch --out DIR).
     grey:   uint16 = round(64 * grey), zlib -- steps of 1/64 count, 50x finer than the sensor's own 1 count, so
             the stitch loses nothing (the grey frame is what is registered); about half the size of float16
     colour: 'full' -- half-size RGB per frame (scans up to big_scan frames);
             'thumb' -- RGB shrunk by `k` (block mean), so the whole colour map fits map_budget_mb;
-            None -- no colour."""
+            None -- no colour.
+    raw:    optional, the camera's own frame (uint16): the frames can be prepared again with other calibrations.
+    Every file is written whole or not at all (temporary name, fsync, rename); then one line is appended to
+    frames.jsonl (fsync): the frame's id, its place in the plan, the stage reading, the files' sha256.  What the
+    journal lists is on the disk, checked by verify()."""
 
     SCALE = 64.0
 
-    def __init__(self, budget_gb: float, root: Path | None = None, colour: str | None = "full", k: int = 1):
-        self.dir = Path(tempfile.mkdtemp(prefix="mstitch_", dir=root))
-        self.budget = budget_gb * 2**30
-        self.colour, self.k = colour, max(int(k), 1)
-        self.meta = []                     # per frame: dict(id, stage, cmd, row, col, tag, sharp)
+    def __init__(self, root: Path, colour: str | None = "full", k: int = 1, raw: bool = False):
+        self.dir = Path(root) / "frames"
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.journal = Path(root) / "frames.jsonl"
+        self.colour, self.k, self.raw = colour, max(int(k), 1), raw
+        self.meta = []                     # per frame: dict(id, n, stage, cmd, row, col, tag, sharp, sha)
         self._cache: dict = {}
         self._lock = threading.Lock()
+        if self.journal.exists():
+            for line in self.journal.read_text(encoding="utf-8").splitlines():
+                try:
+                    e = json.loads(line)
+                except ValueError:          # a line cut by a crash: the frame after it was never confirmed
+                    continue
+                if "repair" in e and e.get("id", -1) < len(self.meta):
+                    self.meta[e["id"]]["sha"].update(e["repair"])      # a file made again from the raw frame
+                elif e.get("id") == len(self.meta):
+                    self.meta.append(e)
 
     @property
     def bytes(self) -> int:
         return sum(f.stat().st_size for f in self.dir.glob("*.npz"))
 
-    def add(self, g, rgb, meta) -> int:
+    def add(self, g, rgb, meta, raw=None) -> int:
+        import os
         k = len(self.meta)
+        sha = {}
         g16 = np.clip(np.round(asnp(g) * self.SCALE), 0, 65535).astype(np.uint16)
-        np.savez_compressed(self.dir / f"g{k:05d}.npz", g=g16)
+        sha["g"] = _atomic_npz(self.dir / f"g{k:05d}.npz", g=g16)
         if rgb is not None and self.colour:
             r8 = asnp(rgb)
             if self.colour == "thumb" and self.k > 1:
                 h, w = r8.shape[0] // self.k * self.k, r8.shape[1] // self.k * self.k
                 r8 = r8[:h, :w].reshape(h // self.k, self.k, w // self.k, self.k, 3).mean((1, 3)).astype(np.uint8)
-            np.savez_compressed(self.dir / f"c{k:05d}.npz", c=r8)
-        self.meta.append(dict(meta, id=k))
-        if k % 20 == 0 and self.bytes > self.budget:
-            raise ScanFailed(f"temporary frames exceed the budget ({self.budget/2**30:.1f} GB): scan a smaller region")
+            sha["c"] = _atomic_npz(self.dir / f"c{k:05d}.npz", c=r8)
+        if raw is not None and self.raw:
+            sha["r"] = _atomic_npz(self.dir / f"r{k:05d}.npz", r=np.asarray(raw).astype(np.uint16))
+        e = dict(meta, id=k, sha=sha)
+        with open(self.journal, "a", encoding="utf-8") as f:
+            f.write(json.dumps(e, default=_js) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        self.meta.append(e)
         return k
+
+    def verify(self) -> dict:
+        """frame id -> {kind ('g' grey, 'c' colour, 'r' raw): 'missing' | 'damaged'}; empty: every frame intact"""
+        bad = {}
+        for e in self.meta:
+            k = e["id"]
+            for kind, h in e.get("sha", {}).items():
+                f = self.dir / f"{kind}{k:05d}.npz"
+                if not f.exists():
+                    bad.setdefault(k, {})[kind] = "missing"
+                elif _sha(f) != h:
+                    bad.setdefault(k, {})[kind] = "damaged"
+        return bad
+
+    def repair(self, k, prep) -> bool:
+        """grey (and colour) of frame k made again from its raw frame, if that is intact"""
+        import os
+        e = self.meta[k]
+        f = self.dir / f"r{k:05d}.npz"
+        if "r" not in e.get("sha", {}) or not f.exists() or _sha(f) != e["sha"]["r"]:
+            return False
+        raw = np.load(f)["r"]
+        g = prep(raw)
+        g16 = np.clip(np.round(asnp(g) * self.SCALE), 0, 65535).astype(np.uint16)
+        rep = {"g": _atomic_npz(self.dir / f"g{k:05d}.npz", g=g16)}
+        if self.colour and "c" in e["sha"]:
+            r8 = asnp(prep.rgb(raw))
+            if self.colour == "thumb" and self.k > 1:
+                h, w = r8.shape[0] // self.k * self.k, r8.shape[1] // self.k * self.k
+                r8 = r8[:h, :w].reshape(h // self.k, self.k, w // self.k, self.k, 3).mean((1, 3)).astype(np.uint8)
+            rep["c"] = _atomic_npz(self.dir / f"c{k:05d}.npz", c=r8)
+        with open(self.journal, "a", encoding="utf-8") as fj:
+            fj.write(json.dumps(dict(id=k, repair=rep)) + "\n")
+            fj.flush()
+            os.fsync(fj.fileno())
+        e["sha"].update(rep)
+        self._cache.pop(k, None)
+        return True
 
     def grey(self, k):
         with self._lock:
@@ -97,17 +195,17 @@ class FrameStore:
             return self._cache[k]
 
     def rgb(self, k):
+        """None when there is none or it is damaged (the map then shows that frame in grey)"""
+        if k in getattr(self, "no_colour", ()):
+            return None
         f = self.dir / f"c{k:05d}.npz"
-        return np.load(f)["c"] if f.exists() else None
-
-    def drop_grey(self, ids):
-        """the grey frames of a finished pass (its pairs and crosses are measured): disk back"""
-        for k in ids:
-            (self.dir / f"g{k:05d}.npz").unlink(missing_ok=True)
-            self._cache.pop(k, None)
+        try:
+            return np.load(f)["c"] if f.exists() else None
+        except Exception:                                   # noqa: BLE001
+            return None
 
     def cleanup(self):
-        shutil.rmtree(self.dir, ignore_errors=True)
+        """the frames stay (they are the session); only the memory goes"""
         self._cache.clear()
 
 
@@ -115,8 +213,11 @@ class FrameStore:
 class Scanner:
     def __init__(self, m, objective, region, lattice: str, out, params: Params | None = None, on_event=None,
                  interactive: bool = True, cal: Calibration | None = None, colour: bool = True, ambient: str | None = None,
-                 focus_points=None, autofocus: bool = True):
+                 focus_points=None, autofocus: bool = True, capture_only: bool = False, resume: bool = False,
+                 keep_raw: bool = False):
         self.m = m
+        self.capture_only, self.resume, self.keep_raw = capture_only, resume, keep_raw
+        self.sess = Path(out) / "session"            # the frames, the plan, the calibrations: kept
         self.obj = objective_key(objective)
         self.region = tuple(map(float, region))
         self.lattice = lattice
@@ -163,10 +264,16 @@ class Scanner:
             raise NotReady(checks)
         W, H = self.cal.frame_size
         plan0, _ = snake(self.region, self.cal.M, W, H, self.p.overlap)
-        n = len(plan0)
+        self.layout(len(plan0))
+        self.emit("info", "plan", f"{len(plan0)} frames, one pass; kept in {self.sess}", frames=len(plan0),
+                  backend=backend.info())
+
+    def layout(self, n):
+        """how the frames are kept: grey for the stitch; big scans a colour map shrunk to map_budget_mb; the disk
+        space checked"""
+        W, H = self.cal.frame_size
         self.n_frames = n
         px = (W // 2) * (H // 2)
-        # big scans: grey for the stitch, a colour map shrunk to map_budget_mb for the eye (mc-operator)
         self.big = n > self.p.big_scan
         if self.big:
             area = n * px * (1 - self.p.overlap) ** 2                      # map pixels at full resolution
@@ -176,20 +283,41 @@ class Scanner:
             self.k, self.colour_mode = 1, ("full" if self.colour else None)
         grey = 1.25 * px                                                    # bytes per frame, compressed (measured)
         col = 0 if not self.colour_mode else (3 * px * 0.6 if self.k == 1 else 3 * px / self.k ** 2)
-        need = n * (grey + col) * 1.2
-        if need > self.p.temp_budget_gb * 2**30:
-            raise ScanFailed(f"{n} frames need {need/2**30:.1f} GB of temporary space > {self.p.temp_budget_gb} GB: "
-                             "scan a smaller region")
+        raw = 4 * px * 1.5 if self.keep_raw else 0
+        need = n * (grey + col + raw) * 1.1
+        self.sess.mkdir(parents=True, exist_ok=True)
+        free = shutil.disk_usage(self.sess).free
+        if need > free:
+            raise ScanFailed(f"{n} frames need {need/2**30:.1f} GB on the disk of {self.sess}, {free/2**30:.1f} GB "
+                             "free: free some, or scan a smaller region")
         if self.big:
             self.emit("info", "plan", f"{n} frames: stitched in grey, the colour map shrunk {self.k}x to <= "
                       f"{self.p.map_budget_mb:.0f} MB")
-        self.emit("info", "plan", f"{len(plan0)} frames, one pass", frames=len(plan0),
-                  backend=backend.info())
+        self.emit("info", "plan", f"the frames need about {need/2**30:.1f} GB ({free/2**30:.0f} GB free)", need_gb=need / 2**30)
 
     # ---- 2 acquisition (prep + registration in a worker, on the GPU, while the stage moves)
+    def _retry(self, what, fn):
+        """the microscope's link can drop for a moment (network, mc-server restarting): try again, waiting longer
+        each time, before giving up -- the frames taken so far are safe on the disk either way"""
+        waits = [2, 5, 10, 20, 30, 60]
+        for i in range(len(waits) + 1):
+            try:
+                return fn()
+            except (ScanFailed, KeyboardInterrupt):
+                raise
+            except Exception as e:                          # noqa: BLE001
+                if i == len(waits):
+                    raise ScanFailed(f"{what}: {e} -- the microscope did not answer for {sum(waits)} s. The frames "
+                                     f"taken are kept: go on with  mstitch scan --resume --out {self.out}")
+                self.emit("warn", "retry", f"{what}: {e}; again in {waits[i]} s ({i + 1}/{len(waits)})")
+                time.sleep(waits[i])
+
     def capture(self, plan, tag: str, early_check=True):
-        W, H = self.cal.frame_size
-        Mh = self.cal.M_half
+        """the plan's frames not on the disk yet (a resumed session: the rest), each kept as soon as it is ready"""
+        done = {e.get("n") for e in self.store.meta}
+        todo = [(n, it) for n, it in enumerate(plan) if n not in done]
+        if done:
+            self.emit("info", "resume", f"{len(done)} of {len(plan)} frames already on the disk: taking the other {len(todo)}")
         q: queue.Queue = queue.Queue(maxsize=8)
         new_ids = []
         sent = [0]
@@ -200,53 +328,57 @@ class Scanner:
                 item = q.get()
                 if item is None:
                     return
+                if err:
+                    continue
                 try:
                     raw, meta = item
                     g = self.prep(raw)
                     meta["sharp"] = sharpness(g)
                     rgb = self.prep.rgb(raw) if self.store.colour else None
-                    k = self.store.add(g, rgb, meta)
+                    k = self.store.add(g, rgb, meta, raw=raw if self.keep_raw else None)
                     new_ids.append(k)
-                except Exception as e:                          # noqa: BLE001
+                except Exception as e:                          # noqa: BLE001  (a full disk, ...)
                     err.append(e)
 
         th = threading.Thread(target=worker, daemon=True)
         th.start()
         rows_done = set()
         b = self.p.back_um
-        for n, (j, i, x, y) in enumerate(plan):
-            if err:
-                break
-            z = self.cal.plane_z(x, y)
-            self.m.goto(x=x - b, y=y - b, z=z)
-            f = self.m.snap(x=x, y=y, z=z, settle_ms=self.p.settle_ms)
-            raw = f.raw()
-            if self.p.average > 1:
-                acc = raw.astype(np.float32)
-                for _ in range(self.p.average - 1):
-                    acc += self.m.snap().raw()
-                raw = acc / self.p.average
-            if n == 0:
-                s = saturation(raw)
-                if not s["ok"]:
-                    q.put(None)
-                    raise ScanFailed(f"saturated at the first frame (p99.9 = {100*s['p999_frac']:.0f} % of full scale): "
-                                     "recalibrate the exposure")
-            q.put((raw, dict(cmd=[x, y, z], stage=list(f.xyz_um[:2]), row=j, col=i, tag=tag, t=time.time())))
-            sent[0] += 1
-            self.emit("info", "frame", f"{tag}: {n + 1}/{len(plan)}", done=n + 1, total=len(plan))
-            if early_check and j not in rows_done:
-                rows_done.add(j)
-                if len(rows_done) == self.p.early_check_rows + 1:
-                    t_w = time.time()
-                    while len(new_ids) + len(err) < sent[0] and time.time() - t_w < 60:
-                        time.sleep(0.02)
-                    self._early_check(list(new_ids))
-        q.put(None)
-        th.join()
+        try:
+            for c_, (n, (j, i, x, y)) in enumerate(todo):
+                if err:
+                    break
+                z = self.cal.plane_z(x, y)
+                self._retry("move", lambda: self.m.goto(x=x - b, y=y - b, z=z))
+                f = self._retry("frame", lambda: self.m.snap(x=x, y=y, z=z, settle_ms=self.p.settle_ms))
+                raw = f.raw()
+                if self.p.average > 1:
+                    acc = raw.astype(np.float32)
+                    for _ in range(self.p.average - 1):
+                        acc += self._retry("frame", lambda: self.m.snap()).raw()
+                    raw = acc / self.p.average
+                if c_ == 0:
+                    s_ = saturation(raw)
+                    if not s_["ok"]:
+                        raise ScanFailed(f"saturated at the first frame (p99.9 = {100*s_['p999_frac']:.0f} % of full scale): "
+                                         "recalibrate the exposure")
+                q.put((raw, dict(n=n, cmd=[x, y, z], stage=list(f.xyz_um[:2]), row=j, col=i, tag=tag, t=time.time())))
+                sent[0] += 1
+                self.emit("info", "frame", f"{tag}: {n + 1}/{len(plan)}", done=len(done) + c_ + 1, total=len(plan))
+                if early_check and not done and j not in rows_done:
+                    rows_done.add(j)
+                    if len(rows_done) == self.p.early_check_rows + 1:
+                        t_w = time.time()
+                        while len(new_ids) + len(err) < sent[0] and time.time() - t_w < 60:
+                            time.sleep(0.02)
+                        self._early_check(list(new_ids))
+        finally:
+            q.put(None)
+            th.join()                       # every frame handed over is on the disk before anything else
         if err:
-            raise ScanFailed(f"frame preparation failed: {err[0]}")
-        return new_ids
+            raise ScanFailed(f"frame preparation / saving failed: {err[0]}. The frames saved are kept: go on with  "
+                             f"mstitch scan --resume --out {self.out}")
+        return [e["id"] for e in self.store.meta]
 
     def _early_check(self, ids):
         ids = [k for k in ids if k < len(self.store.meta)]
@@ -561,39 +693,162 @@ class Scanner:
             raise ScanFailed(f"focus plane: {e}")
         self.cal = Calibration(self.obj, self.cal.ambient)
 
+    # ---- the session: what a stitch needs, kept with the frames
+    def _snapshot(self):
+        """the calibrations as they are now, copied into the session: the frames were prepared with them and the
+        stitch (also later, on another PC) uses them"""
+        dst = self.sess / "calib"
+        dst.mkdir(parents=True, exist_ok=True)
+        for f in self.cal.dir.iterdir():
+            if f.is_file() and not f.name.endswith(".part"):
+                shutil.copy2(f, dst / f.name)
+        self.cal = Calibration(self.obj, self.cal.ambient, root=dst)
+
+    def _session_js(self, status, **extra):
+        js = dict(version=__import__("mstitch").__version__, status=status, objective=self.obj,
+                  ambient=self.cal.ambient, lattice=self.lattice, region=list(self.region), plan=self.plan,
+                  params=asdict(self.p), colour=self.colour, colour_mode=self.colour_mode, k=self.k, big=self.big,
+                  keep_raw=self.keep_raw, created=getattr(self, "created", time.strftime("%Y-%m-%d %H:%M:%S")),
+                  updated=time.strftime("%Y-%m-%d %H:%M:%S"), **extra)
+        self.created = js["created"]
+        write_json(self.sess / "session.json", js)
+
+    def _load_session(self):
+        f = self.sess / "session.json"
+        if not f.exists():
+            raise ScanFailed(f"no scan session in {self.out} (no session/session.json)")
+        js = json.loads(f.read_text(encoding="utf-8"))
+        self.obj, self.lattice, self.region = js["objective"], js["lattice"], tuple(js["region"])
+        self.L = LATTICES.get(self.lattice) if self.lattice else None
+        from . import config
+        self.p = Params().updated(js["params"])
+        if config.RUN_OVERRIDES:
+            self.p = self.p.updated(config.RUN_OVERRIDES)
+        self.cal = Calibration(self.obj, js["ambient"], root=self.sess / "calib")
+        self.plan = [tuple(v) for v in js["plan"]]
+        self.colour, self.colour_mode, self.k, self.big = js["colour"], js["colour_mode"], js["k"], js["big"]
+        self.keep_raw = js.get("keep_raw", False)
+        self.n_frames = len(self.plan)
+        self.created = js.get("created")
+        return js
+
+    @classmethod
+    def from_session(cls, out, on_event=None, interactive=True):
+        """a session taken earlier (maybe on another PC): stitched without the microscope"""
+        f = Path(out) / "session" / "session.json"
+        if not f.exists():
+            raise ScanFailed(f"no scan session in {out} (no session/session.json)")
+        js = json.loads(f.read_text(encoding="utf-8"))
+        cal = Calibration(js["objective"], js["ambient"], root=Path(out) / "session" / "calib")
+        sc = cls(None, js["objective"], js["region"], js["lattice"], out, params=Params(), on_event=on_event,
+                 interactive=interactive, cal=cal)
+        sc._load_session()
+        return sc
+
     def run(self):
-        self.gate()
-        try:
-            self.focus_first()
-        except ScanFailed as e:
-            self.emit("error", "failed", str(e))
-            return dict(ok=False, error=str(e), log=self.log)
+        """take the frames (or the rest of them, --resume) into the session, then stitch (unless capture_only)"""
+        if self.resume:
+            js = self._load_session()
+            self.emit("info", "resume", f"session of {js['created']}: {self.obj}, {self.lattice}, "
+                      f"{len(self.plan)} frames planned")
+            exp = float(self.m.camera.exposure_ms)
+            it = self.cal.item("exposure") or {}
+            if it.get("exposure_ms") and abs(exp - it["exposure_ms"]) > 0.02 * it["exposure_ms"]:
+                raise ScanFailed(f"the camera is at {exp:.2f} ms, the session was taken at {it['exposure_ms']:.2f} ms: "
+                                 "set it back (the frames must match)")
+        else:
+            if (self.sess / "session.json").exists():
+                raise ScanFailed(f"{self.out} already holds a scan session: --resume to go on with it, or another --out")
+            self.gate()
+            try:
+                self.focus_first()
+            except ScanFailed as e:
+                self.emit("error", "failed", str(e))
+                return dict(ok=False, error=str(e), log=self.log)
+            W, H = self.cal.frame_size
+            plan, _ = snake(self.region, self.cal.M, W, H, self.p.overlap, Variant((0, 0), 0, "pass 1"))
+            self.plan = [(int(j), int(i), float(x), float(y)) for (j, i, x, y) in plan]
+            self._snapshot()
+            self._session_js("capturing")
         self.prep = Prep(self.cal)
         self.B_cal = np.linalg.inv(self.cal.A_half)
-        self.store = FrameStore(self.p.temp_budget_gb, colour=self.colour_mode, k=self.k)
+        self.store = FrameStore(self.sess, colour=self.colour_mode, k=self.k, raw=self.keep_raw)
         try:
-            return self._run()
+            try:
+                ids = self.capture(self.plan, "scan")
+            except BaseException:
+                self._session_js("interrupted", frames=len(self.store.meta))
+                raise
+            self._session_js("captured", frames=len(ids))
+            self.emit("info", "captured", f"all {len(ids)} frames on the disk ({self.sess}); "
+                      + ("stitch them with  mstitch stitch --out " + str(self.out) if self.capture_only else "stitching"),
+                      frames=len(ids), out=str(self.out))
+            if self.capture_only:
+                return dict(ok=True, captured=True, frames=len(ids), out=str(self.out), log=self.log)
+            return self._stitch()
         except (ScanFailed, NotReady) as e:
             self.emit("error", "failed", str(e))
             return dict(ok=False, error=str(e), log=self.log)
         finally:
-            if not self.p.keep_frames:
-                self.store.cleanup()
-                self.emit("info", "cleanup", "temporary frames deleted")
+            self.store.cleanup()
 
-    def _run(self):
-        W, H = self.cal.frame_size
-        # one snake over the region; frames registered against their neighbours as they come
-        plan, pitch = snake(self.region, self.cal.M, W, H, self.p.overlap, Variant((0, 0), 0, "pass 1"))
-        ids = self.capture(plan, "scan")
+    def stitch(self):
+        """the frames of the session, checked, stitched (no microscope)"""
+        self.B_cal = np.linalg.inv(self.cal.A_half)
+        self.store = FrameStore(self.sess, colour=self.colour_mode, k=self.k, raw=self.keep_raw)
+        try:
+            return self._stitch()
+        except (ScanFailed, NotReady) as e:
+            self.emit("error", "failed", str(e))
+            return dict(ok=False, error=str(e), log=self.log)
+        finally:
+            self.store.cleanup()
+
+    def _stitch(self):
+        ids = [e["id"] for e in self.store.meta]
+        if not ids:
+            raise ScanFailed("no frames in the session")
         t = time.time()
+        bad = self.store.verify()
+        if not bad:
+            self.emit("info", "integrity", f"all {len(ids)} frames intact (sha256)")
+        out_, grey_only, fixed = [], [], []
+        prep = None
+        for k, kinds in bad.items():
+            if "g" in kinds:
+                if prep is None:
+                    prep = Prep(self.cal)
+                if self.store.repair(k, prep):
+                    fixed.append(k)
+                else:
+                    out_.append(k)
+            elif "c" in kinds:
+                grey_only.append(k)
+        self.store.no_colour = set(grey_only)
+        if fixed:
+            self.emit("warn", "integrity", f"{len(fixed)} frame(s) damaged, made again from their raw frames: {fixed[:20]}")
+        if grey_only:
+            self.emit("warn", "integrity", f"{len(grey_only)} frame(s) with a damaged colour file: stitched, drawn in grey: {grey_only[:20]}")
+        if out_:
+            self.emit("warn", "integrity", f"{len(out_)} frame(s) damaged or missing (no raw frame to remake them), "
+                      f"left out of the stitch: " + "; ".join(f"{k}: {bad[k]}" for k in out_[:10]))
+            ids = [k for k in ids if k not in set(out_)]
+        self._integrity = ([f"{len(out_)} damaged frame(s) left out: the map has holes there"] if out_ else []) + \
+            ([f"{len(grey_only)} frame(s) drawn in grey (colour file damaged)"] if grey_only else [])
+        if len(self.store.meta) < len(self.plan):
+            self.emit("warn", "integrity", f"{len(self.plan) - len(self.store.meta)} planned frames were never taken: "
+                      "the map has holes (mstitch scan --resume --out ... takes them)")
         self.emit("info", "solve", f"final: stitching {len(ids)} frames (pairs, crosses, placement)")
         self._register_new(ids)
         P, sol = self.solve(ids, "final")
         q = self.quality(P, sol)
-        bad = self.bad_frames(P, sol, ids)
+        q["warnings"] += getattr(self, "_integrity", [])
+        if len(self.store.meta) < len(self.plan):
+            q["warnings"].append(f"{len(self.plan) - len(self.store.meta)} planned frames never taken: holes in the map")
+        bad_f = self.bad_frames(P, sol, ids)
         q["stitch_s"] = round(time.time() - t, 1)
-        self._report("final", q, bad, ids)
+        self._report("final", q, bad_f, ids)
+        self._session_js("stitched", frames=len(self.store.meta), quality_ok=bool(q["ok"]))
         all_ids = ids
         on_disk = all_ids
         from .render import render_all

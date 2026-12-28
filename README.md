@@ -44,7 +44,7 @@ The calibrations measured in the experiments (orientation, distortion; dark and 
 ```
 python -m mstitch scan --objective 10x --ambient dark --lattice el56 --region 0 0 800 600 --out scans/chip7
 ```
-1. gate; temporary space estimated (budget 5 GB, frames deleted at the end); a scan of more than 500 frames is
+1. gate; the disk space checked (the frames are kept, see "A session"); a scan of more than 500 frames is
    stitched in grey (frames kept as 16-bit, compressed: 1/64 count steps, no loss) and its colour map is shrunk
    to <= 100 MB;
 2. one snake, every frame approached from the same side, z from the focus plane; frames corrected on the GPU
@@ -69,10 +69,28 @@ A stitch that fails its limits is written to `FAILED_preview/` and reported as f
 
 Exit codes: 0 done, 2 refused by the gate, 3 failed the limits, 1 error. Events: JSON lines on stdout.
 
+## A session: take now, stitch later (anywhere)
+Every scan keeps its frames in `DIR/session/`: the prepared frames (`frames/g*.npz` grey, `c*.npz` colour,
+`r*.npz` the camera's own with `--keep-raw`), the plan, the parameters, and a copy of the calibrations it was
+taken with. Nothing is written half: each file goes to a temporary name, to the disk (fsync), then is renamed;
+then one line goes into `frames.jsonl` (the frame, its place in the plan, the stage reading, sha256 of its files).
+```
+python -m mstitch scan ... --out DIR --capture-only    # take the frames and stop: walk away
+python -m mstitch scan --resume --out DIR              # power cut, link lost, Ctrl+C: the frames not taken yet
+python -m mstitch stitch --out DIR                     # stitch it, on this PC or another (no microscope needed)
+```
+- The microscope not answering (network, mc-server restarting): every move and frame is tried again for about
+  2 min before the scan stops; what is on the disk stays and `--resume` takes the rest.
+- `stitch` checks every file against its sha256 first: a damaged grey frame is made again from its raw frame
+  (`--keep-raw`), a damaged colour file is drawn in grey, a frame that cannot be saved is left out and named.
+- To stitch at home: copy the whole `DIR` (with `session/`), install MStitch there
+  (`pip install "mstitch @ git+https://github.com/andryushonny/MStitch"`, `[cuda]` for an NVIDIA card).
+- About 1 MB (grey) + 1.5 MB (colour) per frame at half size, +7 MB with `--keep-raw`.
+
 ## Output
 `manifest.json` (size, um_per_px, stage_from_px, lattice_from_px, quality), `tiles/*.png`, `crosses.csv`,
 `poses.csv`, `preview.png` (crosses: green used, blue held out, red/orange rejected; bad frames red),
-`report.json`.
+`report.json`; `session/` (the frames, kept).
 
 ## Test
 ```

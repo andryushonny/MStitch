@@ -5,6 +5,9 @@
   python -m mstitch calibrate ITEM --objective 10x --ambient dark|white|yellow [--lattice el56] [--region x0 y0 x1 y1]
         ITEM: all exposure dark flat vignetting focus stage orientation distortion filter scale focus-plane
   python -m mstitch scan     --objective 10x --ambient dark|white|yellow --lattice el56 --region x0 y0 x1 y1 --out DIR [--no-summary]
+  python -m mstitch scan ... --capture-only     # only take the frames (kept in DIR/session), stitch later
+  python -m mstitch scan --resume --out DIR     # go on with an interrupted session
+  python -m mstitch stitch --out DIR [--no-summary]   # stitch a session, without the microscope (any PC)
   python -m mstitch simulate --out DIR          # the whole pipeline on the simulated microscope
 
 Events are printed as JSON lines ({"event": ..., "level": info|warn|error, "msg": ...}); exit code 0 = done,
@@ -50,7 +53,7 @@ def _emit(e):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="mstitch")
-    ap.add_argument("cmd", choices=["info", "status", "calibrate", "scan", "simulate"])
+    ap.add_argument("cmd", choices=["info", "status", "calibrate", "scan", "stitch", "simulate"])
     ap.add_argument("item", nargs="?")
     ap.add_argument("--objective", default="10x")
     ap.add_argument("--lattice", choices=["el56", "opt30"])
@@ -61,6 +64,9 @@ def main(argv=None):
     ap.add_argument("--role", default="assistant", choices=["assistant", "operator"])
     ap.add_argument("--sim", action="store_true", help="the simulated microscope")
     ap.add_argument("--no-summary", action="store_true")
+    ap.add_argument("--capture-only", action="store_true", help="scan: take the frames into the session and stop; stitch later (mstitch stitch --out DIR)")
+    ap.add_argument("--resume", action="store_true", help="scan: go on with the session in --out (the frames not on the disk yet)")
+    ap.add_argument("--keep-raw", action="store_true", help="scan: keep the camera's own frames too (about 2x the disk)")
     ap.add_argument("--blend", choices=["on", "off"], help="soft seams and brightness matching of the map (default on)")
     ap.add_argument("--crop", choices=["on", "off"], help="cut the map to one rectangle (default on)")
     ap.add_argument("--json", action="store_true")
@@ -96,6 +102,22 @@ def main(argv=None):
         return run_sim(a.out or "sim_scan", interactive=not a.no_summary)
 
     from .calib import Calibration, NotReady
+    if a.cmd == "stitch":
+        # a session taken earlier, here or on another PC: no microscope
+        from .scan import ScanFailed, Scanner
+        if not a.out:
+            ap.error("stitch needs --out: the scan's folder (with session/ in it)")
+        try:
+            sc = Scanner.from_session(a.out, on_event=_emit, interactive=not a.no_summary)
+        except ScanFailed as e:
+            _emit(dict(event="failed", level="error", msg=str(e)))
+            return 1
+        if a.blend:
+            sc.p.blend = a.blend == "on"
+        if a.crop:
+            sc.p.crop = a.crop == "on"
+        res = sc.stitch()
+        return 0 if res.get("ok") else 3
     if a.cmd == "status":
         cal = Calibration(a.objective, a.ambient)
         kw = dict(region=tuple(a.region) if a.region else None, lattice=a.lattice)
@@ -151,7 +173,11 @@ def main(argv=None):
 
     if a.cmd == "scan":
         from .scan import ScanFailed, Scanner
-        if not (a.lattice and a.region and a.out and a.ambient):
+        if a.resume:
+            if not a.out:
+                ap.error("scan --resume needs --out: the folder of the session")
+            a.lattice, a.region, a.ambient = a.lattice or "el56", a.region or (0, 0, 1, 1), a.ambient or "dark"   # from the session
+        elif not (a.lattice and a.region and a.out and a.ambient):
             ap.error("scan needs --lattice, --ambient, --region and --out")
         from .config import Params
         prm = Params.load(a.objective.lower() if a.objective.lower().endswith("x") else f"{a.objective}x")
@@ -160,7 +186,8 @@ def main(argv=None):
         if a.crop:
             prm.crop = a.crop == "on"
         sc = Scanner(m, a.objective, a.region, a.lattice, a.out, params=prm, on_event=_emit, interactive=not a.no_summary, ambient=a.ambient, autofocus=a.autofocus == "on",
-                     focus_points=[a.focus_points[i:i + 3] for i in range(0, len(a.focus_points) - 2, 3)])
+                     focus_points=[a.focus_points[i:i + 3] for i in range(0, len(a.focus_points) - 2, 3)],
+                     capture_only=a.capture_only, resume=a.resume, keep_raw=a.keep_raw)
         try:
             res = sc.run()
         except NotReady as e:
