@@ -388,10 +388,19 @@ class Scanner:
         register_pairs(prs, self.store.grey, self.p, self.R, refine="dft")
         if not prs:
             return
-        bad = np.mean([not pr.ok for pr in prs])
         sh = np.array([self.store.meta[k]["sharp"] for k in ids])
         ref = self.cal.items.get("focus", {}).get("sharpness")
-        msg = f"first rows: {100*(1-bad):.0f} % of {len(prs)} pairs good"
+        # frames over empty ground (off the chip, bare substrate) have nothing to correlate: their pairs fail by
+        # nature, not because the scan is wrong -- they are left out of the verdict (placed by the stage)
+        shk = {k: self.store.meta[k]["sharp"] for k in ids}
+        lvl = 0.3 * (ref if ref else float(np.percentile(sh, 75)))
+        blank = [pr for pr in prs if not pr.ok and min(shk[pr.a], shk[pr.b]) < lvl]
+        prs = [pr for pr in prs if pr not in blank]
+        if not prs:
+            self.emit("warn", "early", f"first rows: all {len(blank)} pairs over empty ground: nothing to check yet")
+            return
+        bad = np.mean([not pr.ok for pr in prs])
+        msg = f"first rows: {100*(1-bad):.0f} % of {len(prs)} pairs good" + (f" ({len(blank)} over empty ground left out)" if blank else "")
         if ref:
             msg += f", sharpness {np.median(sh)/ref:.2f} of the focus calibration"
         self.emit("info", "early", msg)

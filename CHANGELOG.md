@@ -1,6 +1,10 @@
 # Changelog
 
 
+## 2.3.2
+- Early check: pairs whose frames are over empty ground (off the chip, bare substrate: much less sharp than the focus calibration) are left out of the verdict -- they have nothing to correlate and are placed by the stage. A region reaching past the sample no longer stops the scan after 2 rows.
+
+
 ## 2.3.1
 - Fix: with an NVIDIA card the scan stopped at the first check of the pairs ("Implicit conversion to a NumPy array is not allowed"): the sub-pixel peak took the correlation's peak from the card as a NumPy array.
 
