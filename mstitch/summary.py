@@ -8,7 +8,7 @@ from __future__ import annotations
 import numpy as np
 
 EDITABLE = [("alpha", "whitening alpha"), ("k_lo", "band k_lo"), ("k_hi", "band k_hi"), ("min_psr", "min PSR"),
-            ("min_rho", "min rho (ECC)"), ("cross_thr", "cross threshold"), ("overlap", "overlap"),
+            ("min_rho", "min rho"), ("cross_thr", "cross threshold"), ("overlap", "overlap"),
             ("average", "frames averaged"), ("target_um", "target, um")]
 
 

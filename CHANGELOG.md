@@ -1,6 +1,16 @@
 # Changelog
 
 
+## 2.2.0
+The stitch made simple and fast: what does not add accuracy is gone.
+- Pairs: one filtered phase correlation per pair, its peak to 1/50 px by the upsampled DFT, once more at the found shift (takes out the window's bias); no ECC iterations, no sub-patches in a scan (ECC stays for the calibrations). About 5x less time per pair, the shift as accurate (0.002-0.01 px rms on test frames).
+- Placement: one linear least squares with the physics in it -- frames rigid (the calibrated distortion is taken out of them), the camera -> drawing map (sample rotation, scale), the stage an affine map plus noise, the crosses on their nodes. x and y are two problems with one sparse matrix: one factorisation, well under a second for 1000 frames. No nonlinear solve, no per-frame covariance (no uncertainty map).
+- Sigmas of pairs and crosses from their own residuals (robust); outliers over 5 sigma out, solved again.
+- One pass: no repeated passes, no stability check between passes, no trial scan before a big one. max_passes, stability_um, max_chi2, trial_frames are still accepted and ignored.
+- Map: every frame is drawn only over its own footprint in a tile, not over the whole 2048 x 2048 tile -- the same tiles (to 1 count), about 15x faster and a fraction of the memory.
+- Quality: the held-out crosses decide (target_um), plus outlier shares, stage scale, scale vs its calibration; the time of the stitch is in the report (stitch_s).
+
+
 ## 2.1.11
 - Pair residuals beyond max_chi2 fail the stitch only when the held-out crosses miss the target too; when the crosses meet it, the pairs' ECC sigma is merely optimistic (real frames) -- a warning.
 - An event "summary" when the summary window opens: the stitch's time ends there, the operator's begins.

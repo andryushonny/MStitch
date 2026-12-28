@@ -6,7 +6,9 @@ is at x + s in a.  From the stage: s ~ M_half (stage_b - stage_a).
 1. Filtered phase correlation (what the experiments settled on): Tukey window, partial whitening |X|^-alpha with
    alpha = 0.8, Gaussian band-pass exp(-(k/k_hi)^2) (1 - exp(-(k/k_lo)^2)); the peak is searched only within the
    stage's uncertainty around the prediction (the sensor's fixed pattern makes a false peak at zero).
-2. Refinement: ECC (Evangelidis-Psarakis), translation: maximises the zero-mean normalised correlation, so it
+2. Refinement in the scan: the peak of that same correlation to 1/50 px by the upsampled DFT (no iterations, no
+   second correlation); rho = normalised correlation of the crops at the measured shift.
+   Refinement in the calibrations: ECC (Evangelidis-Psarakis), translation: maximises the zero-mean normalised correlation, so it
    does not depend on brightness or contrast; sub-pixel warps by the Fourier shift theorem, all pairs of a batch
    at once; covariance of s from the normal matrix and the ECC residual.  The same on 3 sub-patches along the overlap gives point correspondences (for the distortion
    terms of the solve).
@@ -96,14 +98,16 @@ def _filters(shape, p):
 
 
 # ----------------------------------------------------------------------------- 1. phase correlation
-def phase_corr(A, B, pred_frac, p, R: int):
+def phase_corr(A, B, pred_frac, p, R: int, spectra: bool = False):
     """A, B: (n, h, w) crops (B taken at the integer prediction).  Returns integer peak (n, 2) relative to the
     crop alignment, PSR (n,), the windows (n, 2R+1, 2R+1) for the summary."""
     win, band = _filters(A.shape[1:], p)[:2]
     A = (A - A.mean((1, 2), keepdims=True)) * win
     B = (B - B.mean((1, 2), keepdims=True)) * win
-    X = xp.fft.fft2(A) * xp.conj(xp.fft.fft2(B))
-    c = xp.fft.ifft2(X * band / xp.maximum(xp.abs(X), 1e-12) ** p.alpha).real
+    FA, FB = xp.fft.fft2(A), xp.fft.fft2(B)
+    X = FA * xp.conj(FB)
+    F = X * band / xp.maximum(xp.abs(X), 1e-12) ** p.alpha
+    c = xp.fft.ifft2(F).real
     c = xp.fft.fftshift(c, axes=(1, 2))
     n, h, w = c.shape
     cy, cx = h // 2, w // 2
@@ -124,10 +128,62 @@ def phase_corr(A, B, pred_frac, p, R: int):
     mu = (vals * m).sum(1) / cnt
     sd = xp.sqrt(((vals - mu[:, None]) ** 2 * m).sum(1) / cnt)
     psr = (flat[xp.arange(n), k] - mu) / xp.maximum(sd, 1e-12)
-    return peak, psr, win_c
+    if spectra:
+        return peak, psr, win_c, F, FA, FB
+    return peak, psr, win_c, F
 
 
-# ----------------------------------------------------------------------------- 2. refinement: ECC
+# ----------------------------------------------------------------------------- 2. refinement: upsampled DFT (the scan)
+def dft_peak(F, peak, kmax, up=(10, 50)):
+    """The peak of the filtered correlation to a fraction of a pixel, without iterating (Guizar-Sicairos, Thurman,
+    Fienup 2008): c(d) = sum_k F(k) exp(2 pi i k.d) is evaluated directly on a fine grid of shifts d round the
+    integer peak -- two small matrix products instead of a big zero-padded FFT.  The band-pass makes F vanish
+    beyond |k| ~ 3 k_hi, so only those frequencies are summed (kmax).
+    Two zooms: +-1 px in 1/10 px, then +-0.1 px in 1/50 px; a parabola through the best point and its neighbours.
+    F: (n, h, w) filtered cross-power spectrum (unshifted); peak: (n, 2) integer peak (x, y).
+    Returns the peak (n, 2), px, as numpy."""
+    n, h, w = F.shape
+    fy0, fx0 = np.fft.fftfreq(h), np.fft.fftfreq(w)
+    jy, jx = np.nonzero(np.abs(fy0) <= kmax)[0], np.nonzero(np.abs(fx0) <= kmax)[0]
+    Fc = F[:, asxp(jy)][:, :, asxp(jx)].astype(xp.complex64)
+    fy, fx = asxp(fy0[jy], xp.float32), asxp(fx0[jx], xp.float32)
+    c0 = asxp(np.asarray(peak, np.float32))
+    bi = xp.arange(n)
+    for u, half in ((up[0], 1.0), (up[1], 0.1)):
+        d = asxp(np.linspace(-half, half, int(round(2 * half * u)) + 1).astype(np.float32))
+        m = int(d.shape[0])
+        dy = c0[:, 1, None] + d[None]                                               # (n, m)
+        dx = c0[:, 0, None] + d[None]
+        Ky = xp.exp((2j * np.pi) * dy[:, :, None] * fy[None, None, :]).astype(xp.complex64)   # (n, m, hk)
+        Kx = xp.exp((2j * np.pi) * dx[:, None, :] * fx[None, :, None]).astype(xp.complex64)   # (n, wk, m)
+        c = xp.matmul(xp.matmul(Ky, Fc), Kx).real                                    # (n, m_y, m_x)
+        j = xp.argmax(c.reshape(n, -1), 1)
+        iy, ix = xp.clip(j // m, 1, m - 2), xp.clip(j % m, 1, m - 2)
+        cc = c[bi, iy, ix]
+        ym, yp = c[bi, iy - 1, ix], c[bi, iy + 1, ix]
+        xm, xq = c[bi, iy, ix - 1], c[bi, iy, ix + 1]
+        dny, dnx = ym - 2 * cc + yp, xm - 2 * cc + xq
+        oy = xp.where(dny < 0, 0.5 * (ym - yp) / xp.where(dny < 0, dny, -1.0), 0.0)
+        ox = xp.where(dnx < 0, 0.5 * (xm - xq) / xp.where(dnx < 0, dnx, -1.0), 0.0)
+        step = 2 * half / (m - 1)
+        c0 = xp.stack([dx[bi, ix] + xp.clip(ox, -1, 1) * step, dy[bi, iy] + xp.clip(oy, -1, 1) * step], 1)
+    return asnp(c0).astype(float)
+
+
+def rho_spectral(FA, FB, p, shape):
+    """normalised correlation of the two windowed, zero-mean crops as they are aligned, from their spectra and
+    the same smoothing as ECC (Parseval: no transform more): independent of brightness and contrast"""
+    S2 = _filters(shape, p)[2] ** 2
+    S2 = S2.copy()
+    S2[0, 0] = 0
+    num = (FA * xp.conj(FB)).real
+    ab = (num * S2[None]).sum((1, 2))
+    aa = ((FA.real ** 2 + FA.imag ** 2) * S2[None]).sum((1, 2))
+    bb = ((FB.real ** 2 + FB.imag ** 2) * S2[None]).sum((1, 2))
+    return asnp(ab / xp.sqrt(xp.maximum(aa * bb, 1e-30)))
+
+
+# ----------------------------------------------------------------------------- 2b. refinement: ECC (calibrations)
 def ecc_refine(A, B, f0, masks, p, max_iter=None):
     """ECC (Evangelidis & Psarakis 2008), translation, batched: maximises the zero-mean normalised correlation
     rho = <a, b_p> / (|a| |b_p|) over the shift, b_p(x) = b(x + p_shift).  Invariant to gain and offset by
@@ -208,8 +264,11 @@ def _masks(h, w, K, border):
 
 
 # ----------------------------------------------------------------------------- driver
-def register_pairs(pairs: list[Pair], frames, p, R: int, progress=None) -> list[Pair]:
-    """frames: callable id -> 2-D array (device or host, half-size grey, corrected).  Fills pair.s etc."""
+def register_pairs(pairs: list[Pair], frames, p, R: int, progress=None, refine: str = "ecc") -> list[Pair]:
+    """frames: callable id -> 2-D array (device or host, half-size grey, corrected).  Fills pair.s etc.
+    refine="dft": the scan -- one filtered phase correlation per pair, its peak to 1/50 px by the upsampled DFT,
+    the similarity at that shift; no second correlation, no iterations.  refine="ecc": the calibrations -- ECC
+    on the whole overlap and on p.subpatches sub-patches (point correspondences for the distortion)."""
     if not pairs:
         return pairs
     shape0 = None
@@ -235,7 +294,13 @@ def register_pairs(pairs: list[Pair], frames, p, R: int, progress=None) -> list[
             A, B = xp.stack(A), xp.stack(B)
             pred = np.array([pairs[k].pred for k in kk])
             frac = pred - np.round(pred)
-            peak, psr, winc = phase_corr(A, B, frac, p, R)
+            peak, psr, winc, F = phase_corr(A, B, frac, p, R)
+            if refine == "dft":
+                _dft_pairs(pairs, kk, A, B, F, peak, psr, winc, pred, shape0, sc, p, R, frames)
+                done += len(kk)
+                if progress:
+                    progress(done, len(pairs))
+                continue
             peak = asnp(peak).astype(float)
             # second crop at the found integer shift, then refine the fraction
             s_int = np.round(pred) + peak
@@ -297,3 +362,58 @@ def register_pairs(pairs: list[Pair], frames, p, R: int, progress=None) -> list[
             if progress:
                 progress(done, len(pairs))
     return pairs
+
+
+def _dft_pairs(pairs, kk, A, B, F, peak, psr, winc, pred, shape0, sc, p, R, frames):
+    """the scan's refinement.  1: the peak of the filtered correlation of the crops at the prediction, to 1/50 px
+    (upsampled DFT).  2: the crops again at that shift rounded, A moved by the remaining fraction (Fourier shift),
+    the filtered correlation once more: what is left is the bias of step 1 (the crops' windows did not move with
+    the content); its peak, again to 1/50 px, is added.  rho: normalised correlation at the final shift.
+    sigma of s: one number for every pair (p.pair_sigma_px); the solve scales it to what the residuals show."""
+    kmax = min(0.5, 3 * p.k_hi)
+    pki = asnp(peak).astype(float)
+    s1 = np.round(pred) + dft_peak(F, peak, kmax)
+    psr, winc = asnp(psr), asnp(winc)
+    # step 2, one crop size for the batch (the overlap at the found shift)
+    s_int = np.round(s1)
+    shp = np.array([_crop_shape(shape0, si) for si in s_int])
+    sc2 = (int(min(shp[:, 0].min(), sc[0])), int(min(shp[:, 1].min(), sc[1])))
+    s = s1.copy()
+    rho = np.zeros(len(kk))
+    if min(sc2) >= 48:
+        A2, B2 = [], []
+        for k, si in zip(kk, s_int):
+            a, b, _ = _crops(asxp(frames(pairs[k].a), xp.float32), asxp(frames(pairs[k].b), xp.float32), si, sc2)
+            A2.append(a); B2.append(b)
+        A2, B2 = xp.stack(A2), xp.stack(B2)
+        f1 = s1 - s_int
+        kx, ky = _filters(sc2, p)[3:5]
+        ff = asxp(f1.astype(np.float32))
+        ph = xp.exp((2j * np.pi) * (kx[None] * ff[:, 0, None, None] + ky[None] * ff[:, 1, None, None]))
+        A2s = xp.fft.ifft2(xp.fft.fft2(A2) * ph).real.astype(xp.float32)
+        pk2, _, _, F2, FA2, FB2 = phase_corr(A2s, B2, None, p, 2, spectra=True)
+        d = dft_peak(F2, pk2, kmax)
+        ok2 = np.all(np.abs(d) < 0.5, 1)
+        s = np.where(ok2[:, None], s_int + f1 + d, s1)
+        rho = rho_spectral(FA2, FB2, p, sc2)
+    cov = np.eye(2) * p.pair_sigma_px ** 2
+    for t, k in enumerate(kk):
+        pr = pairs[k]
+        pr.s = s[t]
+        pr.cov = cov.copy()
+        pr.psr, pr.rho = float(psr[t]), float(rho[t])
+        pr.peak = (float(pki[t, 0]), float(pki[t, 1]), float(winc[t].max()))
+        pr.window = winc[t].astype(np.float32)
+        pr.sub = []
+        bad = []
+        if min(shp[t]) < 48:
+            bad.append("overlap too small at the found shift")
+        if pr.psr < p.min_psr:
+            bad.append(f"PSR {pr.psr:.0f}")
+        if pr.rho < p.min_rho:
+            bad.append(f"rho {pr.rho:.2f}")
+        if np.any(np.abs(pki[t]) >= R):
+            bad.append("peak at the window edge")
+        if not np.all(np.isfinite(pr.s)) or np.any(np.abs(s[t] - np.round(pred[t]) - pki[t]) > 1.5):
+            bad.append("sub-pixel peak ran away")
+        pr.ok, pr.why = not bad, ", ".join(bad)

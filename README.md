@@ -1,12 +1,11 @@
 # MStitch 2
 
-Stitching for **MControl** scans with a guaranteed, measured accuracy: filtered phase correlation + ECC, crosses of
-the substrate's lattice as anchors, one global least squares. Everything heavy runs on the NVIDIA card (CuPy,
-batches); without a card the same code runs on the CPU.
+Stitching for **MControl** scans with a guaranteed, measured accuracy: filtered phase correlation (sub-pixel by
+the upsampled DFT), crosses of the substrate's lattice as anchors, one linear least squares with the physics in
+it. Everything heavy runs on the NVIDIA card (CuPy, batches); without a card the same code runs on the CPU.
 
 MStitch 2 refuses to scan an objective that is not calibrated, and refuses to call a stitch a result when it
-does not meet its limits. It drives the microscope itself (through mcontrol, as the operator's assistant), so it
-can take frames again and make more passes until the map is stable.
+does not meet its limits. It drives the microscope itself (through mcontrol, as the operator's assistant).
 
 ## Install (operator PC)
 mc-operator installs and updates it by itself. By hand:
@@ -45,22 +44,25 @@ The calibrations measured in the experiments (orientation, distortion; dark and 
 ```
 python -m mstitch scan --objective 10x --ambient dark --lattice el56 --region 0 0 800 600 --out scans/chip7
 ```
-1. gate; temporary space estimated (budget 5 GB, frames deleted at the end); a scan of more than 500 frames
-   starts with a ~100-frame trial in the middle of the region and goes on only if it passed; it is stitched in
-   grey (frames kept as 16-bit, compressed: 1/64 count steps, no loss) and its colour map is shrunk to <= 100 MB;
-2. snake, every frame approached from the same side, z from the focus plane; frames corrected on the GPU while
-   the stage moves; after 2 rows the pairs are checked and the scan stops at once if they fail (focus, exposure);
-3. linear least squares (pairs + stage): zero approximation;
+1. gate; temporary space estimated (budget 5 GB, frames deleted at the end); a scan of more than 500 frames is
+   stitched in grey (frames kept as 16-bit, compressed: 1/64 count steps, no loss) and its colour map is shrunk
+   to <= 100 MB;
+2. one snake, every frame approached from the same side, z from the focus plane; frames corrected on the GPU
+   while the stage moves (dark, flat, half size, the calibrated distortion taken out); after 2 rows the pairs are
+   checked and the scan stops at once if they fail (focus, exposure);
+3. pairs: only frames the stage says overlap; one filtered phase correlation per pair, the peak searched only
+   within the stage's uncertainty round its prediction, to 1/50 px by the upsampled DFT; the same once more at
+   that shift (removes the window's bias); rho, PSR, the peak's place decide whether the pair is good;
 4. crosses found in every frame (both arms needed: labels, hairs, dust do not pass), put into the drawing's
-   coordinates and named by the lattice; a candidate off the lattice is not a cross; 15 % kept out;
-5. nonlinear least squares, all terms: frame positions, scale matrix A, distortion (on top of the calibration),
-   stage scale/rotation and shift; robust loss, outliers out (limited share);
-6. strict limits: held-out crosses vs the lattice (target 0.1 um), chi^2 of pairs and crosses, outlier shares,
-   physics (stage scale, A and distortion vs their calibrations); bad frames are taken again by the same snake
-   shifted a little in X;
-7. another whole pass with the snake shifted a little and started from the opposite corner (a bad pass is never
-   patched: the whole region is taken again), until two passes agree within 0.05 um; then one solve over all;
-8. map (tiles, nearest frame centre, no ghosting), crosses marked, uncertainty map, summary window:
+   coordinates with a first placement and named by the lattice; a candidate off the lattice is not a cross;
+   15 % kept out;
+5. placement: one linear least squares -- frames rigid (the distortion is the calibration's), the camera ->
+   drawing map B (sample rotation and scale), the stage an affine map plus its noise, the crosses on their nodes;
+   sigmas from the residuals (robust), outliers out, solved again (each solve one sparse factorisation, well
+   under a second for 1000 frames);
+6. limits: held-out crosses vs the lattice (target 0.1 um), outlier shares, physics (stage scale, scale vs its
+   calibration); the frames that failed are named;
+7. map (tiles, nearest frame centre, no ghosting), crosses marked, summary window:
    **Confirm** (only if all limits are met) or **Decline** (changed parameters kept for the next scan).
 
 A stitch that fails its limits is written to `FAILED_preview/` and reported as failed, never as the map.
@@ -70,7 +72,7 @@ Exit codes: 0 done, 2 refused by the gate, 3 failed the limits, 1 error. Events:
 ## Output
 `manifest.json` (size, um_per_px, stage_from_px, lattice_from_px, quality), `tiles/*.png`, `crosses.csv`,
 `poses.csv`, `preview.png` (crosses: green used, blue held out, red/orange rejected; bad frames red),
-`uncertainty.png`, `report.json`.
+`report.json`.
 
 ## Test
 ```
@@ -79,6 +81,6 @@ python -m mstitch simulate --no-summary      # every calibration + a scan on the
 ```
 
 ## Layout
-`backend` CuPy/NumPy, `prep` dark/flat/half-size/undistort, `register` phase correlation + ECC (batched),
-`crosses` detection and lattice, `solve` least squares, `scan` the whole scan, `calib` the gate, `calibrate`
+`backend` CuPy/NumPy, `prep` dark/flat/half-size/undistort, `register` phase correlation (batched; ECC for the
+calibrations), `crosses` detection and lattice, `solve` least squares, `scan` the whole scan, `calib` the gate, `calibrate`
 the procedures, `render` map and marks, `summary` the window, `sim` the simulated microscope.

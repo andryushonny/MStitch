@@ -68,6 +68,7 @@ class Solution:
     chi2_pairs: float = np.nan
     chi2_cross: float = np.nan
     pair_chi: np.ndarray = None       # per pair
+    pair_resid: np.ndarray = None     # (n, 2) um, per pair
     cross_resid: np.ndarray = None    # (n, 2) um, every cross (used, held out, rejected)
     cost: float = np.nan
     nfev: int = 0
@@ -285,3 +286,117 @@ def _frame_sigma(J, N):
         return np.sqrt(np.maximum(out, 0))
     except Exception:
         return np.full(N, np.nan)
+
+
+# ----------------------------------------------------------------------------- the scan's placement (linear)
+def place(P: Problem, S0: np.ndarray, sig_pair: float, use_crosses: bool, sig_cross_scale: float = 1.0,
+          O=None, sigma_S_rel: float = 0.01, sigma_t0: float = 1.0):
+    r"""Where every frame is, from plain geometric facts.  Every one is a straight line in the unknowns, so the
+    whole thing is one linear least squares problem -- no iterations, no starting point:
+
+      pair (a, b)   X_b - X_a - B s_ab = 0                 the overlap: how far b is from a       sig_pair (um)
+      stage k       X_k - S x_k - t0 = 0                   the stage: an affine map + noise        sigma_stage
+      cross f       X_f + B (q - c) = O + pitch (i, j)     a cross sits on its lattice node        its own sigma
+      priors        B = B_cal, S = S0 (calibrations); t0 = 0 without crosses (it fixes where the map is), and
+                    without crosses B is the calibration's (nothing else measures the scale)
+
+    O, the lattice origin, is the one the crosses were named with (fixed: it is the gauge with crosses).
+
+    X: frame centres, um in the drawing's axes.  B: camera half px -> drawing um (the sample's rotation and the
+    scale; prior = the scale calibration).  S, t0: stage -> drawing.  The distortion is
+    the calibration's, already taken out of the frames: they are rigid, only shifted.
+    The x row of every equation holds only x unknowns (X^x, O^x, B's and S's first rows, t0^x) and the y row the
+    same with the same coefficients: two problems with one matrix -- sparse, positive definite, (N + 6) square;
+    one factorisation, two right-hand sides.  Returns X (N, 2), B, S, t0."""
+    from scipy.sparse.linalg import splu
+    N = len(P.stage)
+    c, _ = frame_geom(P.W, P.H)
+    cr = [x for x in P.crosses if x.use and not x.hold and x.idx is not None] if use_crosses else []
+    use_crosses = bool(cr)
+    O = np.zeros(2) if O is None else np.asarray(O, float)
+    iB = N
+    iS = N + 2
+    it = N + 4
+    n = N + 5
+    R, C, V = [], [], []
+    rhs = []
+    r = 0
+
+    def rows(cols_vals, w, b):
+        """append m rows: cols_vals list of (col array (m,), val array (m,)); w (m,) sqrt weights; b (m, 2)"""
+        nonlocal r
+        m = len(w)
+        ri = np.arange(r, r + m)
+        for cc, vv in cols_vals:
+            R.append(ri); C.append(np.broadcast_to(cc, (m,))); V.append(np.broadcast_to(vv, (m,)) * w)
+        rhs.append(np.asarray(b, float).reshape(m, 2) * w[:, None])
+        r += m
+
+    ok = [pr for pr in P.pairs if pr.ok]
+    if ok:
+        a = np.array([pr.a for pr in ok]); b = np.array([pr.b for pr in ok])
+        s = np.array([pr.s for pr in ok], float)
+        rows([(b, 1.0), (a, -1.0), (iB, -s[:, 0]), (iB + 1, -s[:, 1])],
+             np.full(len(ok), 1 / sig_pair), np.zeros((len(ok), 2)))
+    k = np.arange(N)
+    st = np.asarray(P.stage, float)
+    rows([(k, 1.0), (iS, -st[:, 0]), (iS + 1, -st[:, 1]), (it, -1.0)], np.full(N, 1 / P.sigma_stage), np.zeros((N, 2)))
+    if use_crosses:
+        f = np.array([x.frame for x in cr])
+        q = np.array([x.q for x in cr], float) - c
+        sB = np.linalg.norm(P.B0, 2)
+        sig = sig_cross_scale * np.sqrt([sB ** 2 * x.sigma ** 2 + P.sigma_fab ** 2 for x in cr])
+        rows([(f, 1.0), (iB, q[:, 0]), (iB + 1, q[:, 1])], 1 / sig,
+             O + P.pitch * np.array([x.idx for x in cr], float))
+    # priors: B, S row by row (row 1 of each goes with x, row 2 with y: the rhs columns)
+    sB = np.linalg.norm(P.B0, 2)
+    # without crosses nothing but the calibration knows the scale (B and S free together could shrink the map
+    # to fit the stage's noise): B is the calibration's
+    wB = 1 / (max(P.sigma_B_rel if use_crosses else 0.0, 1e-6) * sB)
+    rows([(iB, 1.0)], np.array([wB]), P.B0[:, 0][None]); rows([(iB + 1, 1.0)], np.array([wB]), P.B0[:, 1][None])
+    sS = np.linalg.norm(S0, 2)
+    wS = 1 / (sigma_S_rel * sS)
+    rows([(iS, 1.0)], np.array([wS]), S0[:, 0][None]); rows([(iS + 1, 1.0)], np.array([wS]), S0[:, 1][None])
+    rows([(it, 1.0)], np.array([1 / (sigma_t0 if not use_crosses else 1e5)]), np.zeros((1, 2)))
+    J = sp.csr_matrix((np.concatenate(V), (np.concatenate(R), np.concatenate(C))), shape=(r, n))
+    rhs = np.concatenate(rhs)
+    # columns to unit length (um, half px and stage um differ by orders of magnitude): a well-conditioned matrix
+    cn = np.sqrt(np.asarray(J.multiply(J).sum(0)).ravel())
+    cn[cn == 0] = 1.0
+    Js = J @ sp.diags(1 / cn)
+    z = splu((Js.T @ Js).tocsc()).solve(Js.T @ rhs) / cn[:, None]
+    X = z[:N]
+    B = np.array([z[iB], z[iB + 1]]).T          # column j of z = coordinate j: B[j] = (z[iB, j], z[iB+1, j])
+    S = np.array([z[iS], z[iS + 1]]).T
+    return X, B, S, z[it]
+
+
+def residuals(P: Problem, sol: Solution, sig_pair: float, sig_cross_scale: float = 1.0):
+    """per pair: |X_b - X_a - B s| / sig_pair (a chi per coordinate); per cross: the residual from its node, um"""
+    chis = np.full(len(P.pairs), np.nan)
+    rp = np.full((len(P.pairs), 2), np.nan)
+    for k, pr in enumerate(P.pairs):
+        if pr.s is not None and np.all(np.isfinite(pr.s)):
+            rp[k] = sol.X[pr.b] - sol.X[pr.a] - sol.B @ pr.s
+            chis[k] = np.hypot(*rp[k]) / sig_pair / np.sqrt(2)
+    sol.pair_chi, sol.pair_resid = chis, rp
+    okp = np.array([pr.ok for pr in P.pairs], bool)
+    sol.chi2_pairs = float(np.nanmean(chis[okp] ** 2)) if okp.any() else np.nan
+    sol.cross_resid = None
+    if P.crosses:
+        c, _ = frame_geom(P.W, P.H)
+        q = np.array([cr.q for cr in P.crosses])
+        f = np.array([cr.frame for cr in P.crosses])
+        Wd = sol.X[f] + (q - c) @ sol.B.T
+        res = np.full((len(P.crosses), 2), np.nan)
+        for i, cr in enumerate(P.crosses):
+            if cr.idx is not None:
+                res[i] = Wd[i] - sol.O - P.pitch * np.array(cr.idx)
+                cr.resid = res[i]
+        sol.cross_resid = res
+        used = np.array([cr.use and not cr.hold and cr.idx is not None for cr in P.crosses])
+        if used.any():
+            sB = np.linalg.norm(P.B0, 2)
+            sig = sig_cross_scale * np.array([np.hypot(sB * cr.sigma, P.sigma_fab) for cr in P.crosses])
+            sol.chi2_cross = float(np.nanmean((np.hypot(*res[used].T) / sig[used]) ** 2 / 2))
+    return sol

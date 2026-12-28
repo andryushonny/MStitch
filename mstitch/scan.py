@@ -8,18 +8,18 @@ r"""A scan, from the gate to the confirmed map.
 2  pass: the snake; frames prepared on the GPU while the stage moves (dark, flat, half-size grey, distortion) and
    registered in batches as soon as both frames of a pair are in.  After the first rows the pairs are checked:
    if too many fail (focus, exposure, an empty substrate), the scan stops at once and says why.
-3  zero approximation: linear least squares, pairs + stage.
-4  crosses found in every frame, put into the drawing's coordinates, named by the lattice; candidates off the
-   lattice are not crosses; 15 % of the nodes kept out for validation.  Linear again with the crosses.
-5  nonlinear least squares with every term (frames, scale A, distortion, stage scale/rotation, shift), outliers
-   out (limited), repeated.
-6  quality: held-out crosses vs the lattice, chi^2 of pairs and crosses, outlier shares, physics (stage scale,
-   change of A and of the distortion vs the calibration).  Bad frames -> the same snake shifted a little in X
-   takes them again; repeated up to max_reshoot_rounds.
-7  stability: another pass with the grid shifted and the snake from the opposite corner; both must agree within
-   stability_um; up to max_passes.  Then one solve over all frames.
-8  map + crosses + uncertainty map + summary; the temporary frames are deleted.  If the limits are not met the
-   scan is reported as FAILED and no map is offered as the result.
+3  pairs: only frames that overlap by the stage; per pair one filtered phase correlation (searched within the
+   stage's uncertainty round its prediction), the peak to 1/50 px by the upsampled DFT, checked once more at
+   that shift (register.py).
+4  crosses found in every frame, put into the drawing's coordinates with a first placement (pairs + stage),
+   named by the lattice; candidates off the lattice are not crosses; 15 % of the nodes kept out for validation.
+5  placement (solve.place): one linear least squares -- rigid frames, the camera -> drawing map B (the sample's
+   rotation, the scale), the stage an affine map plus noise, the crosses on their nodes; the calibrated
+   distortion already taken out of the frames.  The sigmas from the residuals (robust), outliers out, again.
+6  quality: held-out crosses vs the lattice (the truth), outlier shares, physics (stage scale, scale vs its
+   calibration).  The frames that failed are named.
+7  map + crosses + summary; the temporary frames are deleted.  If the limits are not met the scan is reported
+   as FAILED and no map is offered as the result.
 """
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ from .optics import frame_geom
 from .plan import Variant, shifted, snake
 from .prep import Prep, saturation, sharpness
 from .register import Pair, find_pairs, register_pairs
-from .solve import Problem, Solution, linear, nonlinear, stage_affine
+from .solve import Problem, Solution, place, residuals
 
 
 class ScanFailed(RuntimeError):
@@ -176,15 +176,14 @@ class Scanner:
             self.k, self.colour_mode = 1, ("full" if self.colour else None)
         grey = 1.25 * px                                                    # bytes per frame, compressed (measured)
         col = 0 if not self.colour_mode else (3 * px * 0.6 if self.k == 1 else 3 * px / self.k ** 2)
-        # big scans keep only the frames of the pass being taken (earlier passes: pairs and crosses kept)
-        need = n * (grey + col) * (1.2 if self.big else self.p.max_passes)
+        need = n * (grey + col) * 1.2
         if need > self.p.temp_budget_gb * 2**30:
             raise ScanFailed(f"{n} frames need {need/2**30:.1f} GB of temporary space > {self.p.temp_budget_gb} GB: "
                              "scan a smaller region")
         if self.big:
             self.emit("info", "plan", f"{n} frames: stitched in grey, the colour map shrunk {self.k}x to <= "
                       f"{self.p.map_budget_mb:.0f} MB")
-        self.emit("info", "plan", f"{len(plan0)} frames per pass, up to {self.p.max_passes} passes", frames=len(plan0),
+        self.emit("info", "plan", f"{len(plan0)} frames, one pass", frames=len(plan0),
                   backend=backend.info())
 
     # ---- 2 acquisition (prep + registration in a worker, on the GPU, while the stage moves)
@@ -254,7 +253,7 @@ class Scanner:
         if len(ids) < 3:
             return
         prs = self._pairs_among(ids)
-        register_pairs(prs, self.store.grey, self.p, self.R)
+        register_pairs(prs, self.store.grey, self.p, self.R, refine="dft")
         if not prs:
             return
         bad = np.mean([not pr.ok for pr in prs])
@@ -313,57 +312,58 @@ class Scanner:
         return P
 
     def solve(self, ids, label):
+        """one linear least squares (solve.place) with the physics in it: rigid frames, the camera -> drawing map B,
+        the stage an affine map, the crosses on their nodes.  Then the sigmas from the residuals themselves
+        (robust), outliers out, solved again -- a few times; each solve is one sparse factorisation."""
         P = self.problem(ids)
         S0 = self.B_cal @ self.cal.M_half
-        X, _ = linear(P, S0)
-        self.emit("info", "solve", f"{label}: zero approximation (pairs + stage)")
-        # crosses
-        if self.L:
+        sB = np.linalg.norm(self.B_cal, 2)
+        sp_ = self.p.pair_sigma_px * sB                     # um
+        t = time.time()
+        X, B, S, t0 = place(P, S0, sp_, False)
+        O = np.zeros(2)
+        self.emit("info", "solve", f"{label}: first placement (pairs + stage)")
+        use = bool(self.L)
+        if use:
+            # the crosses are put into the drawing with this first placement and named by the lattice
             self._name_crosses(P, X, ids)
-            X, O = linear(P, S0, use_crosses=True)
-        else:
-            O = np.zeros(2)
-        S, t0 = stage_affine(P.stage, X)
-        init = Solution(X=X, B=self.B_cal.copy(), theta=None, S=S, t0=t0, O=O)
-        # one pass has too few frames to refine the distortion reliably: only the solve over all passes does
-        fit_th = label == "final"
-        sol = nonlinear(P, init, fit_theta=fit_th, fit_B=bool(self.L))
-        # variance components: the ECC and cross-centre sigmas are scaled so that each group's residuals match
-        # them (robust: the largest 10 % left out); the factors are reported and limited in quality()
-        self.var_pair, self.var_cross = self._variance_factors(P, sol)
-        for pr in P.pairs:
-            pr.cov = pr.cov * self.var_pair
-            pr.sub = [(x, s_, c_ * self.var_pair) for (x, s_, c_) in pr.sub]
-        for cr in P.crosses:
-            cr.sigma *= np.sqrt(self.var_cross)
-        P.sigma_fab *= np.sqrt(self.var_cross)
-        sol = nonlinear(P, sol, fit_theta=fit_th, fit_B=bool(self.L))
-        # outliers: limited share, then once more
-        for _ in range(2):
-            dropped = self._outliers(P, sol)
-            if not dropped:
+            O = self.O_lattice
+        scs = 1.0
+        sol = None
+        for it in range(4):
+            X, B, S, t0 = place(P, S0, sp_, use, scs, O)
+            sol = residuals(P, Solution(X=X, B=B, theta=np.zeros(0), S=S, t0=t0, O=O), sp_, scs)
+            # the sigmas the residuals show (median absolute deviation: outliers do not inflate it)
+            okp = np.array([pr.ok for pr in P.pairs], bool)
+            if okp.sum() >= 5:
+                r = np.abs(sol.pair_resid[okp]).ravel()
+                sp_new = max(1.4826 * float(np.median(r)), 0.002)
+            else:
+                sp_new = sp_
+            scs_new = scs
+            if use:
+                ur = [c for c in P.crosses if c.use and not c.hold and c.idx is not None and c.resid is not None]
+                if len(ur) >= 5:
+                    sig = np.array([np.hypot(sB * c.sigma, P.sigma_fab) for c in ur])
+                    z = np.abs(np.array([c.resid for c in ur]) / sig[:, None]).ravel()
+                    scs_new = max(1.4826 * float(np.median(z)), 1.0)
+            changed = abs(sp_new / sp_ - 1) > 0.05 or abs(scs_new / scs - 1) > 0.05
+            sp_, scs = sp_new, scs_new
+            sol = residuals(P, sol, sp_, scs)
+            dropped = self._outliers(P, sol, scs)
+            if not dropped and not changed:
                 break
-            sol = nonlinear(P, sol, fit_theta=fit_th, fit_B=bool(self.L))
+        if dropped or changed:
+            X, B, S, t0 = place(P, S0, sp_, use, scs, O)
+            sol = residuals(P, Solution(X=X, B=B, theta=np.zeros(0), S=S, t0=t0, O=O), sp_, scs)
+        self.sig_pair_um, self.var_pair, self.var_cross = sp_, 1.0, scs ** 2
+        self.emit("info", "solve", f"{label}: solved in {time.time() - t:.1f} s; pairs agree to {sp_:.4f} um (sigma), "
+                  f"crosses x{scs:.2f} their own sigma")
         for c in P.crosses:
             c._src.resid, c._src.use = c.resid, c.use
         for pr in P.pairs:
             pr._src.ok, pr._src.why = pr.ok, pr.why
         return P, sol
-
-    @staticmethod
-    def _variance_factors(P, sol):
-        def trimmed(v):
-            v = np.sort(v[np.isfinite(v)])
-            return float(np.mean(v[:max(1, int(0.9 * len(v)))])) if len(v) else 1.0
-        okp = np.array([pr.ok for pr in P.pairs], bool)
-        fp = trimmed(sol.pair_chi[okp] ** 2) if okp.any() else 1.0
-        used = [c for c in P.crosses if c.use and not c.hold and c.idx is not None and c.resid is not None]
-        if used:
-            sig = np.array([np.hypot(np.linalg.norm(P.B0, 2) * c.sigma, P.sigma_fab) for c in used])
-            fc = trimmed((np.hypot(*np.array([c.resid for c in used]).T) / sig) ** 2 / 2)
-        else:
-            fc = 1.0
-        return max(fp, 1.0), max(fc, 1.0)
 
     def _name_crosses(self, P, X, ids):
         c, _ = frame_geom(P.W, P.H)
@@ -372,6 +372,7 @@ class Scanner:
         Wd = np.array([X[cr.frame] + P.B0 @ (cr.q - c) for cr in P.crosses])
         tol = self.p.lattice_tol_frac * P.pitch
         O, idx, res, ok = assign(Wd, P.pitch, tol)
+        self.O_lattice = np.asarray(O, float)
         nodes = {}
         for cr, i, k in zip(P.crosses, idx, ok):
             cr.idx = tuple(int(v) for v in i) if k else None
@@ -389,7 +390,9 @@ class Scanner:
         self.emit("info", "crosses", f"{len(nodes)} lattice nodes, {int(ok.sum())} observations, {n_off} candidates off "
                   f"the lattice (not crosses)", nodes=len(nodes), off=n_off)
 
-    def _outliers(self, P, sol):
+    def _outliers(self, P, sol, scs=1.0):
+        """pairs and crosses more than 5 sigma off the solution (sigma: what the residuals show), the worst first,
+        at most the allowed share at a time"""
         dropped = 0
         chi = sol.pair_chi
         okp = np.array([pr.ok for pr in P.pairs])
@@ -400,8 +403,9 @@ class Scanner:
                 P.pairs[k].ok, P.pairs[k].why = False, f"outlier chi {chi[k]:.1f}"
                 dropped += 1
         if P.crosses:
-            sig = np.array([np.hypot(np.linalg.norm(P.B0, 2) * c.sigma, P.sigma_fab) for c in P.crosses])
-            r = np.array([np.hypot(*c.resid) if c.resid is not None else 0 for c in P.crosses]) / sig
+            sB = np.linalg.norm(P.B0, 2)
+            sig = scs * np.array([np.hypot(sB * c.sigma, P.sigma_fab) for c in P.crosses])
+            r = np.array([np.hypot(*c.resid) if c.resid is not None else 0 for c in P.crosses]) / sig / np.sqrt(2)
             used = np.array([c.use and not c.hold and c.idx is not None for c in P.crosses])
             lim = max(int(self.p.max_cross_outliers * used.sum()), 1)
             for k in np.argsort(-r)[:lim]:
@@ -418,15 +422,15 @@ class Scanner:
         okp = np.array([pr.ok for pr in P.pairs])
         q["pairs"] = int(len(P.pairs)); q["pairs_ok"] = int(okp.sum())
         q["pair_outliers"] = float(np.mean([("outlier" in pr.why) for pr in P.pairs])) if P.pairs else 0
+        q["pair_sigma_um"] = float(getattr(self, "sig_pair_um", np.nan))
         q["chi2_pairs"] = sol.chi2_pairs
-        q["pair_var_factor"] = float(getattr(self, "var_pair", 1.0))
-        q["cross_var_factor"] = float(getattr(self, "var_cross", 1.0))
         cr = P.crosses
         used = [c for c in cr if c.use and not c.hold and c.idx is not None]
         hold = [c for c in cr if c.hold and c.idx is not None]
         q["crosses_used"] = len(used); q["crosses_held"] = len(hold)
         q["nodes"] = len({c.idx for c in cr if c.idx is not None})
         q["cross_outliers"] = float(np.mean(["outlier" in c.flags for c in cr if c.idx is not None])) if used else 0
+        q["cross_var_factor"] = float(getattr(self, "var_cross", 1.0))
         q["chi2_crosses"] = sol.chi2_cross
         hr = np.array([c.resid for c in hold if c.resid is not None and np.all(np.isfinite(c.resid))]).reshape(-1, 2)
         q["holdout_rms_um"] = float(np.sqrt((hr ** 2).sum(1).mean())) if len(hr) else np.nan
@@ -437,43 +441,30 @@ class Scanner:
         q["stage_rot_deg"] = float(np.degrees(np.arctan2(sol.S[1, 0], sol.S[0, 0])))
         dB = np.linalg.norm(sol.B - self.B_cal) / np.linalg.norm(self.B_cal)
         q["A_change"] = float(dB)
-        from .optics import Distortion
-        D = Distortion(P.W, P.H, P.D0.degree)
-        q["distortion_change_px"] = float(2 * np.hypot(*D.delta(D.field()[0], sol.theta).T).max()) if len(sol.theta) else 0.0
-        q["sigma_frame_um_max"] = float(np.nanmax(sol.sigma_X)) if sol.sigma_X is not None else np.nan
-        px_um = float(np.sqrt(abs(np.linalg.det(np.linalg.inv(sol.B)))))
-        q["px_per_um_half"] = px_um
-        # verdict
+        q["sample_rot_deg"] = float(np.degrees(np.arctan2(sol.B[1, 0], sol.B[0, 0]) - np.arctan2(self.B_cal[1, 0], self.B_cal[0, 0])))
+        q["px_per_um_half"] = float(np.sqrt(abs(np.linalg.det(np.linalg.inv(sol.B)))))
+        # verdict: the crosses kept out of the solve are the truth
         fails = []
+        q["warnings"] = []
         if self.L:
             if not np.isfinite(q["holdout_rms_um"]):
                 fails.append("no held-out crosses to validate (no crosses found on the lattice)")
             elif q["holdout_rms_um"] > p.target_um:
                 fails.append(f"held-out crosses {q['holdout_rms_um']:.3f} um > target {p.target_um} um")
+        else:
+            q["warnings"].append("no lattice: nothing validates the map, the stage and the scale calibration hold it")
         if q["pair_outliers"] > p.max_pair_outliers:
             fails.append(f"pair outliers {100*q['pair_outliers']:.1f} % > {100*p.max_pair_outliers:.0f} %")
         if q["cross_outliers"] > p.max_cross_outliers:
             fails.append(f"cross outliers {100*q['cross_outliers']:.1f} % > {100*p.max_cross_outliers:.0f} %")
-        q["warnings"] = []
-        if q["pair_var_factor"] > p.max_chi2:
-            msg = (f"pair residuals {np.sqrt(q['pair_var_factor']):.1f}x their ECC sigma (limit {np.sqrt(p.max_chi2):.0f}x)")
-            # the crosses are the truth: when the held-out ones meet the target, the pairs' formal sigma is only
-            # optimistic (real frames: correlated noise, texture-poor overlaps) -- weighed down by the solve, said,
-            # not a failure
-            if self.L and np.isfinite(q["holdout_rms_um"]) and q["holdout_rms_um"] <= p.target_um:
-                q["warnings"].append(msg + ": the held-out crosses meet the target, the pairs' sigma is just optimistic")
-            else:
-                fails.append(msg + ": the shifts disagree -- distortion or scale calibration off, or the stage moved "
-                                   "during exposure")
         if max(abs(s - 1) for s in sc) > p.max_stage_scale_dev:
             fails.append(f"stage scale {sc.round(4).tolist()} off by > {100*p.max_stage_scale_dev:.1f} %: the stage's "
                          "predictions miss -- recalibrate the orientation")
         elif max(abs(s - 1) for s in sc) > 0.005:
             q["warnings"].append(f"stage scale {sc.round(4).tolist()} vs the drawing (absorbed by the solve; the crosses hold the map)")
-        if self.L and dB > p.max_A_change:
-            fails.append(f"scale A moved {100*dB:.2f} % from its calibration: recalibrate the scale")
-        if q["distortion_change_px"] > max(2 * 3 * (self.cal.distortion.boot_max if self.cal.distortion else 0), 0.3):
-            fails.append(f"distortion differs by {q['distortion_change_px']:.2f} px from its calibration: recalibrate it")
+        bs = np.linalg.svd(sol.B, compute_uv=False) / np.linalg.svd(self.B_cal, compute_uv=False)
+        if self.L and max(abs(bs - 1)) > p.max_A_change:
+            fails.append(f"scale moved {100*max(abs(bs - 1)):.2f} % from its calibration: recalibrate the scale")
         q["fails"] = fails
         q["ok"] = not fails
         return q
@@ -590,90 +581,22 @@ class Scanner:
                 self.store.cleanup()
                 self.emit("info", "cleanup", "temporary frames deleted")
 
-    def trial(self):
-        """a big scan starts with a trial: ~100 frames in the middle of the region, stitched and checked like the
-        real one (2 passes); the scan goes on only if it passed, with the time per frame measured"""
-        W, H = self.cal.frame_size
-        from .plan import field_um
-        f = field_um(self.cal.M, W, H) * (1 - self.p.overlap)
-        n = int(np.sqrt(self.p.trial_frames))
-        cx, cy = (self.region[0] + self.region[2]) / 2, (self.region[1] + self.region[3]) / 2
-        sub = (cx - n * f[0] / 2, cy - n * f[1] / 2, cx + n * f[0] / 2, cy + n * f[1] / 2)
-        if sub[2] - sub[0] >= self.region[2] - self.region[0] and sub[3] - sub[1] >= self.region[3] - self.region[1]:
-            return None
-        self.emit("info", "trial", f"trial scan: ~{n * n} frames in the middle of the region, 2 passes")
-        p = self.p.updated({"max_passes": 2, "trial_frames": 0})
-        t = time.time()
-        tr = Scanner(self.m, self.obj, sub, self.lattice, self.out / "trial", params=p, on_event=self.on_event,
-                     interactive=False, cal=self.cal, colour=False, ambient=self.cal.ambient,
-                     focus_points=self.focus_points)
-        tr.on_event = lambda e: self.on_event(dict(e, msg="trial: " + e.get("msg", "")))
-        res = tr.run()
-        shutil.rmtree(self.out / "trial", ignore_errors=True)
-        q = res.get("quality", {})
-        if not res.get("ok"):
-            raise ScanFailed("trial scan failed, the big scan is not started: " + ("; ".join(q.get("fails", [])) or res.get("error", "")))
-        per = (time.time() - t) / max(len(tr.store.meta), 1)
-        eta = per * self.n_frames * 2 / 60
-        self.emit("info", "trial", f"trial passed: held-out crosses {q.get('holdout_rms_um', float('nan')):.3f} um; "
-                  f"the scan will take about {eta:.0f} min for 2 passes", eta_min=eta)
-        return q
-
     def _run(self):
         W, H = self.cal.frame_size
-        if self.big and self.p.trial_frames:
-            self.trial()
-        # every pass is a whole new snake: shifted by a little (reshoot_shift_frac of the field) and started from
-        # the opposite corner, so the result cannot depend on where and how the snake went
-        sh = self.p.reshoot_shift_frac
-        variants = [Variant((0, 0), 0, "pass 1"), Variant((sh, sh * 0.7), 3, "pass 2"),
-                    Variant((2 * sh, sh * 0.3), 1, "pass 3"), Variant((3 * sh, sh), 2, "pass 4")]
-        passes, results = [], []
-        for v in variants[:self.p.max_passes]:
-            plan, pitch = snake(self.region, self.cal.M, W, H, self.p.overlap, v)
-            if self.big and passes:                     # the previous pass's frames: measured, not needed any more
-                self.store.drop_grey(passes[-1][1])
-            ids = self.capture(plan, v.name, early_check=not passes)
-            self._register_new(ids)
-            P, sol = self._solve_and_find(ids, v.name)
-            q = self.quality(P, sol)
-            bad = self.bad_frames(P, sol, ids)
-            self._report(v.name, q, bad, ids)
-            passes.append((v, ids))
-            results.append((P, sol, q))
-            if len(passes) >= 2:
-                st = self._stability(results[-2], results[-1])
-                self.emit("info", "stability", f"passes {len(passes)-1} and {len(passes)} differ by {st:.3f} um "
-                          f"(limit {self.p.stability_um})", diff_um=st)
-                if st <= self.p.stability_um and q["ok"] and results[-2][2]["ok"]:
-                    break
-                if st <= self.p.stability_um:
-                    # stable but short of the limits: another pass gives the same answer (the error is systematic:
-                    # calibration, focus, bare frames), so the stitch is finished and shown with what failed
-                    self.emit("warn", "stable", f"{v.name}: as the pass before it, still short of the limits: "
-                              "more passes will not change it; the map is made and the summary says what failed")
-                    break
-            if bad or not q["ok"]:
-                self.emit("warn", "reshoot", f"{v.name}: {len(bad)} bad frames / limits not met -- the whole region "
-                          "again with the snake shifted", why={int(ids[k]): w for k, w in list(bad.items())[:20]})
-        # one solve over the passes (big scans: no pairs between passes -- each pass is held by the crosses)
-        all_ids = sorted({k for _, ids in passes for k in ids})
-        if not self.big:
-            self._register_new(all_ids, cross_pass=True)
-        P, sol = self._solve_and_find(all_ids, "final")
+        # one snake over the region; frames registered against their neighbours as they come
+        plan, pitch = snake(self.region, self.cal.M, W, H, self.p.overlap, Variant((0, 0), 0, "pass 1"))
+        ids = self.capture(plan, "scan")
+        t = time.time()
+        self.emit("info", "solve", f"final: stitching {len(ids)} frames (pairs, crosses, placement)")
+        self._register_new(ids)
+        P, sol = self.solve(ids, "final")
         q = self.quality(P, sol)
-        if len(passes) >= 2:
-            q["stability_um"] = self._stability(results[-2], results[-1])
-            if q["stability_um"] > self.p.stability_um:
-                q["fails"].append(f"passes disagree by {q['stability_um']:.3f} um > {self.p.stability_um} um")
-                q["ok"] = False
-        else:
-            q["fails"].append("only one pass: stability not shown (max_passes = 1)")
-            q["ok"] = False
-        self._report("final", q, {}, all_ids)
+        bad = self.bad_frames(P, sol, ids)
+        q["stitch_s"] = round(time.time() - t, 1)
+        self._report("final", q, bad, ids)
+        all_ids = ids
+        on_disk = all_ids
         from .render import render_all
-        # the map from the frames still on disk (big scans: the last pass), placed by the solve over all passes
-        on_disk = [k for k in all_ids if (self.store.dir / f"g{k:05d}.npz").exists()]
         res = render_all(self, P, sol, q, all_ids, draw=on_disk, k=self.k)
         if self.interactive:
             from .summary import show_summary
@@ -703,7 +626,7 @@ class Scanner:
                if (p.a, p.b) not in have]
         if prs:
             t = time.time()
-            register_pairs(prs, self.store.grey, self.p, self.R)
+            register_pairs(prs, self.store.grey, self.p, self.R, refine="dft")
             self.pairs += prs
             self.emit("info", "pairs", f"{len(prs)} pairs registered in {time.time()-t:.1f} s, "
                       f"{sum(p.ok for p in prs)} good", n=len(prs))
@@ -717,47 +640,11 @@ class Scanner:
                 self.crosses += cs
                 self._cross_done = getattr(self, "_cross_done", set()) | set(new_frames)
 
-    def _solve_and_find(self, ids, label):
-        P, sol = self.solve(ids, label)
-        return P, sol
-
-    def _stability(self, r1, r2) -> float:
-        """how much two passes' solutions differ, um: the lattice residuals of the nodes both saw (rms), the
-        distortion fields (max), and -- without crosses -- the scale/rotation A over the region"""
-        (P1, s1, q1), (P2, s2, q2) = r1, r2
-        ext = np.hypot(self.region[2] - self.region[0], self.region[3] - self.region[1])
-        dA = np.linalg.norm(s1.B - s2.B, 2) / np.linalg.norm(s1.B, 2) * ext
-        from .optics import Distortion
-        D = Distortion(P1.W, P1.H, P1.D0.degree)
-        g = D.field(9, 7)[0]
-        d1 = D.delta(g, s1.theta) if len(s1.theta) else np.zeros((len(g), 2))
-        d2 = D.delta(g, s2.theta) if len(s2.theta) else np.zeros((len(g), 2))
-        dD = float(np.sqrt(((d1 - d2) ** 2).sum(1).mean())) * np.linalg.norm(s1.B, 2)
-        # per node: the mean residual of its observations in each pass and that mean's sigma
-        def nodes(P):
-            out = {}
-            for c in P.crosses:
-                if c.idx is not None and c.resid is not None and c.use:
-                    s_ = np.hypot(np.linalg.norm(P.B0, 2) * c.sigma, P.sigma_fab)
-                    out.setdefault(c.idx, []).append((c.resid, s_))
-            return {k: (np.mean([r for r, _ in v], 0), np.sqrt(np.mean([s_ ** 2 for _, s_ in v]) / len(v))) for k, v in out.items()}
-        n1, n2 = nodes(P1), nodes(P2)
-        common = set(n1) & set(n2)
-        if common:
-            d2 = np.mean([np.sum((n1[k][0] - n2[k][0]) ** 2) for k in common])
-            noise2 = np.mean([2 * (n1[k][1] ** 2 + n2[k][1] ** 2) for k in common])   # 2 coordinates
-            dN = float(np.sqrt(max(d2 - noise2, 0.0)))          # what the crosses' own noise does not explain
-        else:
-            dN = 0.0
-        # with crosses the map is held by them: a difference of A is not extrapolated over the region (it is
-        # what the nodes' residuals and the distortion show); without crosses it is
-        return float(max(dD, dN) if self.L and common else max(dA, dD, dN))
-
     def _report(self, label, q, bad, ids):
         lvl = "info" if q["ok"] else "warn"
         msg = (f"{label}: held-out crosses {q.get('holdout_rms_um', np.nan):.3f} um, pairs {q['pairs_ok']}/{q['pairs']} "
-               f"chi2 {q['chi2_pairs']:.2f}, crosses {q['crosses_used']} (+{q['crosses_held']} held out) "
-               f"chi2 {q['chi2_crosses']:.2f}, stage scale {np.round(q['stage_scale'], 4).tolist()}")
+               f"(sigma {q['pair_sigma_um']:.4f} um), crosses {q['crosses_used']} (+{q['crosses_held']} held out), "
+               f"stage scale {np.round(q['stage_scale'], 4).tolist()}, sample rotation {q['sample_rot_deg']:+.3f} deg")
         if q["fails"]:
             msg += " | " + "; ".join(q["fails"])
         if bad:

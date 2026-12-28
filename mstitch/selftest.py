@@ -29,7 +29,7 @@ def run_sim(out="sim_scan", interactive=False, region=(0, 0, 600, 450), lattice=
     if not (d / "calib.json").exists():
         (d / "calib.json").write_text(json.dumps({"objective": obj, "frame_size": [m.W, m.H], "items": {}}))
     have = {k.split("@")[0] for k in json.loads((d / "calib.json").read_text())["items"]}
-    log = lambda s: print("  " + s, flush=True)
+    log = lambda s: None if isinstance(s, dict) else print("  " + s, flush=True)
     t = time.time()
     m.goto(x=300, y=220, z=5.0)
     steps = [("exposure", lambda: C.exposure(m, obj, ambient='dark', log=log)),
@@ -59,7 +59,7 @@ def run_sim(out="sim_scan", interactive=False, region=(0, 0, 600, 450), lattice=
     print(f"distortion error vs truth: {2*np.sqrt(((dl - m.D.delta(p))**2).sum(1).mean()):.3f} px rms (full), "
           f"truth max {2*np.hypot(*m.D.delta(p).T).max():.2f} px")
     from .config import Params
-    pr = Params(max_passes=2 if quick else 3, max_reshoot_rounds=1, **(params or {}))
+    pr = Params(**(params or {}))
     sc = Scanner(m, obj, region, lattice, out, params=pr, interactive=interactive, cal=cal)
     res = sc.run()
     print(json.dumps({k: res.get(k) for k in ("ok", "status", "decision")}, default=str))

@@ -143,55 +143,67 @@ def render_all(sc, P, sol, q, ids, tile=2048, preview_max=3000, draw=None, k=1) 
                            and (fp[4 * n:4 * n + 4].max(0) >= t_lo).all() and (fp[4 * n:4 * n + 4].min(0) <= t_hi).all()])
             if not len(ff):
                 continue
-            vv, uu = xp.mgrid[0:h, 0:w].astype(xp.float32)
-            wx = float(t_lo[0]) + um_px * uu
-            wy = float(t_lo[1]) + um_px * vv
             best = xp.full((h, w), 1e30, xp.float32)
             own = xp.full((h, w), -1, xp.int32)
             img = xp.zeros((h, w, 3), xp.float32)
             geo = []
+            # every frame only over its own footprint in this tile (not the whole tile): the work is the frames'
+            # area, whatever the tile size
             for n in ff:
+                fu = (fp[4 * n:4 * n + 4] - t_lo) / um_px
+                u0, v0 = np.floor(fu.min(0)).astype(int) - 1
+                u1, v1 = np.ceil(fu.max(0)).astype(int) + 2
+                u0, v0, u1, v1 = max(u0, 0), max(v0, 0), min(u1, w), min(v1, h)
+                if u1 <= u0 or v1 <= v0:
+                    continue
+                sl = (slice(v0, v1), slice(u0, u1))
+                vv, uu = xp.mgrid[v0:v1, u0:u1].astype(xp.float32)
+                wx = float(t_lo[0]) + um_px * uu
+                wy = float(t_lo[1]) + um_px * vv
                 qx = A[0, 0] * (wx - X[n, 0]) + A[0, 1] * (wy - X[n, 1]) + c[0]
                 qy = A[1, 0] * (wx - X[n, 0]) + A[1, 1] * (wy - X[n, 1]) + c[1]
                 inside = (qx >= 0) & (qx <= W - 1) & (qy >= 0) & (qy <= H - 1)
-                d = xp.sqrt((wx - X[n, 0]) ** 2 + (wy - X[n, 1]) ** 2) / um_px      # map px from the frame's centre
-                sel = inside & (d < best)
                 if not bool(inside.any()):
                     continue
-                best = xp.where(sel, d, best)
-                own = xp.where(sel, n, own)
-                geo.append((n, qx, qy, inside, d))
+                d = xp.sqrt((wx - X[n, 0]) ** 2 + (wy - X[n, 1]) ** 2) / um_px      # map px from the frame's centre
+                sel = inside & (d < best[sl])
+                best[sl] = xp.where(sel, d, best[sl])
+                own[sl] = xp.where(sel, n, own[sl])
+                geo.append((n, sl, qx, qy, inside, d))
             if blend:
                 # soft seams: every frame that covers a pixel weighs exp(-(d - d_nearest) / band), times a taper to 0
                 # at its own border (no step where a frame ends); every frame placed by the same solve, so the
                 # mixed pixels are the same point of the sample (< 0.2 px apart): nothing doubles, nothing moves
                 num = xp.zeros((h, w, 3), xp.float32)
                 den = xp.zeros((h, w), xp.float32)
-                for (n, qx, qy, inside, d) in geo:
+                for (n, sl, qx, qy, inside, d) in geo:
                     edge = xp.minimum(xp.minimum(qx, W - 1 - qx), xp.minimum(qy, H - 1 - qy)) / k
-                    wgt = xp.exp(-(d - best) / (band_px / 3)) * xp.clip(edge / band_px, 0, 1) * inside
-                    wgt = xp.where(d - best > band_px, 0, wgt)
+                    bs = best[sl]
+                    wgt = xp.exp(-(d - bs) / (band_px / 3)) * xp.clip(edge / band_px, 0, 1) * inside
+                    wgt = xp.where(d - bs > band_px, 0, wgt)
                     if not bool((wgt > 0).any()):
                         continue
                     fimg, kk = frame_img(ids[n])
                     fi = asxp(fimg) * gains.get(n, 1.0)
                     ty_, tx_ = (qy - (kk - 1) / 2) / kk, (qx - (kk - 1) / 2) / kk
+                    crd = xp.stack([ty_, tx_])
                     for ch in range(3):
-                        num[..., ch] += wgt * ndi.map_coordinates(fi[..., ch], xp.stack([ty_, tx_]), order=1, mode="nearest")
-                    den += wgt
+                        num[sl + (ch,)] += wgt * ndi.map_coordinates(fi[..., ch], crd, order=1, mode="nearest")
+                    den[sl] += wgt
                 img = xp.where(den[..., None] > 0, num / xp.maximum(den, 1e-12)[..., None], 0)
                 own = xp.where(den > 0, own, -1)
             else:
-                for (n, qx, qy, inside, d) in geo:
-                    sel = own == n
+                for (n, sl, qx, qy, inside, d) in geo:
+                    sel = own[sl] == n
                     if not bool(sel.any()):
                         continue
                     fimg, kk = frame_img(ids[n])
                     fi = asxp(fimg)
                     ty_, tx_ = (qy - (kk - 1) / 2) / kk, (qx - (kk - 1) / 2) / kk     # into the (shrunk) image
+                    crd = xp.stack([ty_, tx_])
                     for ch in range(3):
-                        v = ndi.map_coordinates(fi[..., ch], xp.stack([ty_, tx_]), order=1, mode="nearest")
-                        img[..., ch] = xp.where(sel, v, img[..., ch])
+                        v = ndi.map_coordinates(fi[..., ch], crd, order=1, mode="nearest")
+                        img[sl + (ch,)] = xp.where(sel, v, img[sl + (ch,)])
             rgba = xp.concatenate([xp.clip(img, 0, 255), xp.where(own >= 0, 255, 0)[..., None].astype(xp.float32)], -1)
             rgba = asnp(rgba).astype(np.uint8)
             name = f"tiles/{ty}_{tx}.png"
