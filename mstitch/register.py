@@ -147,7 +147,7 @@ def dft_peak(F, peak, kmax, up=(10, 50)):
     jy, jx = np.nonzero(np.abs(fy0) <= kmax)[0], np.nonzero(np.abs(fx0) <= kmax)[0]
     Fc = F[:, asxp(jy)][:, :, asxp(jx)].astype(xp.complex64)
     fy, fx = asxp(fy0[jy], xp.float32), asxp(fx0[jx], xp.float32)
-    c0 = asxp(np.asarray(peak, np.float32))
+    c0 = asxp(asnp(peak).astype(np.float32))
     bi = xp.arange(n)
     for u, half in ((up[0], 1.0), (up[1], 0.1)):
         d = asxp(np.linspace(-half, half, int(round(2 * half * u)) + 1).astype(np.float32))

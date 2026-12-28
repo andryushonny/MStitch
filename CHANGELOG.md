@@ -1,6 +1,10 @@
 # Changelog
 
 
+## 2.3.1
+- Fix: with an NVIDIA card the scan stopped at the first check of the pairs ("Implicit conversion to a NumPy array is not allowed"): the sub-pixel peak took the correlation's peak from the card as a NumPy array.
+
+
 ## 2.3.0
 Take the frames now, stitch later, anywhere -- and lose nothing on the way.
 - Every scan keeps its frames in `DIR/session/` with the plan, the parameters and a copy of the calibrations (they are no longer temporary). Each file is written whole or not at all (temporary name, fsync, rename), then logged in `frames.jsonl` with its sha256.
